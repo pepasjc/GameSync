@@ -229,19 +229,39 @@ class RomListView(QListView):
         idx = self.currentIndex()
         return self._model.rom_at(idx.row()) if idx.isValid() else None
 
-    def move_selection(self, delta: int) -> None:
+    def move_selection(
+        self,
+        delta: int,
+        hint: QAbstractItemView.ScrollHint = QAbstractItemView.ScrollHint.EnsureVisible,
+    ) -> None:
         cur = self.currentIndex()
         row = cur.row() if cur.isValid() else -1
         new_row = max(0, min(self._model.rowCount() - 1, row + delta))
         new_idx = self._model.index(new_row, 0)
         self.setCurrentIndex(new_idx)
-        self.scrollTo(new_idx, QAbstractItemView.ScrollHint.EnsureVisible)
+        self.scrollTo(new_idx, hint)
+
+    def _viewport_rows(self) -> int:
+        """How many rows fit in the visible viewport.
+
+        Used by page-up / page-down so L2 / R2 scroll by the user's
+        actual screen size instead of a hard-coded 8.  On a tall list
+        the old 8-row step often just moved the selection inside the
+        already-visible viewport — no scroll happened and L2 felt
+        broken.
+        """
+        row_h = max(theme.CARD_H, 1)
+        return max(1, self.viewport().height() // row_h)
 
     def page_up(self) -> None:
-        self.move_selection(-8)
+        step = self._viewport_rows()
+        # ``PositionAtTop`` forces the viewport to actually move even
+        # when the new selection is still on screen.
+        self.move_selection(-step, QAbstractItemView.ScrollHint.PositionAtTop)
 
     def page_down(self) -> None:
-        self.move_selection(8)
+        step = self._viewport_rows()
+        self.move_selection(step, QAbstractItemView.ScrollHint.PositionAtBottom)
 
     def row_count(self) -> int:
         return self._model.rowCount()
