@@ -12,8 +12,8 @@ android {
         applicationId = "com.savesync.android"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.5.4"
+        versionCode = 10
+        versionName = "0.5.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

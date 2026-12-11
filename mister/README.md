@@ -27,7 +27,7 @@ Python, uploads it, and then runs the client's own selftest **on the device**, s
 a reported success is a verified one:
 
 ```
-GameSync 0.5.4 selftest
+GameSync 0.5.5 selftest
   python                 3.9.6 on linux
   shared rules           ok (GBA_zelda_minish_cap_usa)
   saturn format          ok
