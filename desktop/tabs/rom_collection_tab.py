@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
@@ -24,6 +23,7 @@ from PyQt6.QtWidgets import (
 from chd_converter import find_chdman
 from config import SYSTEM_CHOICES, load_config, resolve_profile_for_sd
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 
 def format_build_confirmation_message(
@@ -383,12 +383,7 @@ class RomCollectionTab(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Current Source", "Collection Name", "Type", "Match", "Region"]
         )
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        flexible_columns(self.table, fill={1: 3, 0: 2})
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         make_sortable(self.table)
         layout.addWidget(self.table)

@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
@@ -28,6 +27,7 @@ import theme
 from config import SYSTEM_CHOICES, get_retroachievements_credentials
 from shared.ra_hash import ra_hash_supported
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 _STATUS_COLORS = {
     ra.STATUS_SUPPORTED: theme.tint(theme.OK),
@@ -177,11 +177,7 @@ class RetroAchievementsTab(QWidget):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         make_sortable(self.table)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(_COL_FILE, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(_COL_GAME, QHeaderView.ResizeMode.Stretch)
-        for col in (_COL_SYSTEM, _COL_KIND, _COL_STATUS, _COL_ACHIEVEMENTS, _COL_ID):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        flexible_columns(self.table, fill={_COL_GAME: 3, _COL_FILE: 2})
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.cellDoubleClicked.connect(self._open_game_page)

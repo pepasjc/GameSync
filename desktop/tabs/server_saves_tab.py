@@ -7,7 +7,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -38,6 +37,7 @@ from config import (
 from dialogs.history_dialog import HistoryDialog
 from saroo_format import SATURN_DOWNLOAD_FORMATS, convert_saturn_save_format
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 
 def _saturn_download_choices() -> list[str]:
@@ -129,9 +129,7 @@ class ServerSavesTab(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Console", "Game ID", "Name", "Last Saved", "Size", "Files"]
         )
-        self.table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
-        )
+        flexible_columns(self.table, fill=2)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)

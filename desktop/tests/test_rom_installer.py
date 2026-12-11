@@ -72,7 +72,8 @@ def test_psio_profile_defaults_to_psio_archive(tmp_path):
 
     assert plan.extract_format == "psio"
     assert plan.extract_archive is True
-    assert plan.target_path == tmp_path / "Example Game"
+    # Folder follows the filename, which carries the region the name lacks.
+    assert plan.target_path == tmp_path / "Example Game (USA)"
     assert derive_download_filename("Example Game (USA).chd", "psio") == "Example Game (USA).cu2"
 
 
@@ -556,16 +557,29 @@ def test_strip_disc_tag():
     assert strip_disc_tag("No Disc Game") == "No Disc Game"
 
 
-def test_clean_ps1_title_strips_translation_and_disc_tags():
+def test_clean_ps1_title_strips_disc_tag_keeps_translation_tag():
+    assert clean_ps1_title("Some Game (Japan) [T-En by X v1.1] (Disc 1)") == (
+        "Some Game (Japan) [T-En by X v1.1]"
+    )
+    # Over 60 chars: the title is shortened, the tags are kept.
     assert (
         clean_ps1_title(
             "Ace Combat 3 - Electrosphere (Japan, Asia) (Rev 1) [T-En by Team NEMO v0.9] (Disc 1)"
         )
-        == "Ace Combat 3 - Electrosphere (Japan, Asia) (Rev 1)"
+        == "Ace Combat 3 (Japan, Asia) (Rev 1) [T-En by Team NEMO v0.9]"
     )
+    assert clean_ps1_title("Grandia (USA) (Disc 2) [Restored]") == "Grandia (USA) [Restored]"
 
 
-def test_psio_folder_strips_translation_tag(tmp_path):
+def test_clean_ps1_title_shortens_title_before_tags():
+    a = clean_ps1_title("Marvel Super Heroes vs. Street Fighter (USA) [Tag Hack by Someone v1.0]")
+    b = clean_ps1_title("Marvel Super Heroes vs. Street Fighter (USA) [Tag Hack by Someone v2.0]")
+    assert a != b
+    assert len(a) <= PSIO_MAX_NAME and len(b) <= PSIO_MAX_NAME
+    assert a.endswith("(USA) [Tag Hack by Someone v1.0]")
+
+
+def test_psio_folder_keeps_translation_tag(tmp_path):
     profile = {"device_type": "PSIO", "path": str(tmp_path), "system": "PS1", "rom_format": "auto"}
     rom = {
         "rom_id": "SLPS00001",
@@ -576,7 +590,35 @@ def test_psio_folder_strips_translation_tag(tmp_path):
     }
     plan = build_install_plan(profile, rom, "PS1")
     assert plan.extract_format == "psio"
-    assert plan.target_path == tmp_path / "Some Game (Japan)"
+    assert plan.target_path == tmp_path / "Some Game (Japan) [T-En by Someone]"
+
+
+def test_psio_hack_and_original_get_separate_folders(tmp_path):
+    # The server's catalog name drops [Restored]; only the filename keeps it.
+    profile = {"device_type": "PSIO", "path": str(tmp_path), "system": "PS1", "rom_format": "auto"}
+    rows = [
+        {
+            "rom_id": "SLUS00821__street_fighter_alpha_3_usa_restored",
+            "title_id": "SLUS00821",
+            "system": "PS1",
+            "name": "Street Fighter Alpha 3 (USA)",
+            "filename": "Street Fighter Alpha 3 (USA) [Restored].chd",
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+        {
+            "rom_id": "SLUS00821__street_fighter_alpha_3_usa",
+            "title_id": "SLUS00821",
+            "system": "PS1",
+            "name": "Street Fighter Alpha 3 (USA)",
+            "filename": "Street Fighter Alpha 3 (USA).chd",
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+    ]
+    plans = [build_install_plan(profile, r, "PS1") for r in rows]
+    assert [p.target_path for p in plans] == [
+        tmp_path / "Street Fighter Alpha 3 (USA) [Restored]",
+        tmp_path / "Street Fighter Alpha 3 (USA)",
+    ]
 
 
 def test_psio_collapses_multidisc_into_single_entry(tmp_path):
@@ -642,6 +684,165 @@ def test_raw_format_keeps_discs_separate(tmp_path):
     assert all("disc_members" not in r for r in grouped)
 
 
+def _grandia_two_editions_catalog():
+    """Two 2-disc editions sharing one PS1 serial — even when an older server
+    collapses all four under a single primary_rom_id / disc_total=4 and strips
+    [Restored] from the DAT-normalized ``name``."""
+    return [
+        {
+            "rom_id": "SCUS94457",
+            "primary_rom_id": "SCUS94457",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 1).chd",
+            "size": 500,
+            "disc_index": 1,
+            "disc_total": 4,
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+        {
+            "rom_id": "SCUS94457__d2",
+            "primary_rom_id": "SCUS94457",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 2).chd",
+            "size": 510,
+            "disc_index": 3,
+            "disc_total": 4,
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+        {
+            "rom_id": "SCUS94457__restored_d1",
+            "primary_rom_id": "SCUS94457",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 1) [Restored].chd",
+            "size": 520,
+            "disc_index": 2,
+            "disc_total": 4,
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+        {
+            "rom_id": "SCUS94457__restored_d2",
+            "primary_rom_id": "SCUS94457",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 2) [Restored].chd",
+            "size": 530,
+            "disc_index": 4,
+            "disc_total": 4,
+            "extract_formats": ["cue", "eboot", "psio"],
+        },
+    ]
+
+
+def test_same_serial_multidisc_editions_split_into_separate_games_mister():
+    profile = _mister_profile(target="usb")
+    rows = group_multidisc_roms(profile, _grandia_two_editions_catalog(), "PS1")
+
+    assert [r["name"] for r in rows] == ["Grandia (USA)", "Grandia (USA) [Restored]"]
+    assert [r["disc_total"] for r in rows] == [2, 2]
+    assert [r["rom_id"] for r in rows] == ["SCUS94457", "SCUS94457__restored_d1"]
+    assert [r["size"] for r in rows] == [500 + 510, 520 + 530]
+
+    vanilla_plans = build_install_plans(profile, rows[0], "PS1")
+    restored_plans = build_install_plans(profile, rows[1], "PS1")
+    assert {str(p.target_path.parent) for p in vanilla_plans} == {
+        "/media/usb0/games/PSX/Grandia (USA)"
+    }
+    assert {str(p.target_path.parent) for p in restored_plans} == {
+        "/media/usb0/games/PSX/Grandia (USA) [Restored]"
+    }
+    assert [p.rom_id for p in restored_plans] == [
+        "SCUS94457__restored_d1",
+        "SCUS94457__restored_d2",
+    ]
+
+
+def test_same_serial_multidisc_editions_split_for_psio_and_eboot(tmp_path):
+    psio_profile = {
+        "device_type": "PSIO",
+        "path": str(tmp_path),
+        "system": "PS1",
+        "rom_format": "auto",
+    }
+    psio_rows = group_multidisc_roms(psio_profile, _grandia_two_editions_catalog(), "PS1")
+    assert [r["name"] for r in psio_rows] == ["Grandia (USA)", "Grandia (USA) [Restored]"]
+    assert [r["disc_total"] for r in psio_rows] == [2, 2]
+    assert [r["rom_id"] for r in psio_rows] == ["SCUS94457", "SCUS94457__restored_d1"]
+    assert all(r.get("install_members") is None for r in psio_rows)
+    psio_plans = [build_install_plan(psio_profile, r, "PS1") for r in psio_rows]
+    # One folder per edition, no "(Disc N)" in either.
+    assert [p.target_path for p in psio_plans] == [
+        tmp_path / "Grandia (USA)",
+        tmp_path / "Grandia (USA) [Restored]",
+    ]
+
+    eboot_profile = {
+        "device_type": "Generic",
+        "path": str(tmp_path),
+        "system": "PS1",
+        "rom_format": "eboot",
+    }
+    eboot_rows = group_multidisc_roms(eboot_profile, _grandia_two_editions_catalog(), "PS1")
+    assert [r["name"] for r in eboot_rows] == ["Grandia (USA)", "Grandia (USA) [Restored]"]
+    assert [r["disc_total"] for r in eboot_rows] == [2, 2]
+    assert [r["rom_id"] for r in eboot_rows] == ["SCUS94457", "SCUS94457__restored_d1"]
+    plans = [build_install_plan(eboot_profile, r, "PS1") for r in eboot_rows]
+    assert [p.target_path for p in plans] == [
+        tmp_path / "Grandia (USA)" / "EBOOT.PBP",
+        tmp_path / "Grandia (USA) [Restored]" / "EBOOT.PBP",
+    ]
+
+
+def test_lone_disc_and_duplicate_disc_number_do_not_collapse():
+    profile = _mister_profile(target="usb")
+    roms = [
+        {
+            "rom_id": "g1",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 1).chd",
+        },
+        {
+            "rom_id": "g2",
+            "title_id": "SCUS94457",
+            "system": "PS1",
+            "name": "Grandia (USA) (Disc 1)",
+            "filename": "Grandia (USA) (Disc 1).cue",
+        },
+    ]
+    rows = group_multidisc_roms(profile, roms, "PS1")
+    assert len(rows) == 2
+    assert all("disc_members" not in r for r in rows)
+
+
+def test_multidisc_version_tags_with_dots_stay_separate_without_filename():
+    profile = _mister_profile(target="usb")
+    roms = [
+        {
+            "rom_id": f"r_{ver}_{disc}",
+            "title_id": "SLPS00001",
+            "system": "PS1",
+            "name": f"Ecsaform (Japan) (Disc {disc}) [T-En v{ver}]",
+        }
+        for ver in ("1.1", "1.2")
+        for disc in (2, 1)
+    ]
+    rows = group_multidisc_roms(profile, roms, "PS1")
+    assert [r["name"] for r in rows] == [
+        "Ecsaform (Japan) [T-En v1.1]",
+        "Ecsaform (Japan) [T-En v1.2]",
+    ]
+    assert [r["disc_total"] for r in rows] == [2, 2]
+    assert [r["rom_id"] for r in rows] == ["r_1.1_1", "r_1.2_1"]
+
+
 def test_safe_extract_zip_rejects_path_traversal(tmp_path):
     archive = tmp_path / "bad.zip"
     with zipfile.ZipFile(archive, "w") as zf:
@@ -652,7 +853,7 @@ def test_safe_extract_zip_rejects_path_traversal(tmp_path):
 
 
 def test_clean_ps1_title_strips_non_ascii_and_caps_length():
-    assert clean_ps1_title("Pokémon (USA) [T-En]") == "Pokemon (USA)"
+    assert clean_ps1_title("Pokémon (USA) [T-En]") == "Pokemon (USA) [T-En]"
     assert clean_ps1_title("A" * 80) == "A" * PSIO_MAX_NAME
     assert len(clean_ps1_title("A" * 80)) <= PSIO_MAX_NAME
 
@@ -1006,9 +1207,9 @@ def test_opl_strips_disc_tag_and_illegal_chars_in_name(tmp_path):
 
 
 def test_archive_install_stages_in_tmp_not_on_target(tmp_path, monkeypatch):
-    """The zip is downloaded and unzipped off the target device.
+    """The zip is downloaded off the target device and unpacked onto it.
 
-    Only the extracted files ever touch the target folder — no ``.zip.part``,
+    Only the extracted files ever touch the target folder (no ``.zip.part``),
     and the staging dir is gone afterwards.
     """
     import rom_installer
@@ -1027,7 +1228,7 @@ def test_archive_install_stages_in_tmp_not_on_target(tmp_path, monkeypatch):
 
     staged: list[Path] = []
 
-    def fake_download(_plan, tmp_path_, progress_callback=None):
+    def fake_download(_plan, tmp_path_, progress_callback=None, status_callback=None):
         staged.append(tmp_path_)
         # Nothing may be written to the target while downloading/extracting.
         assert not target.exists()
@@ -1143,3 +1344,47 @@ def test_safe_extract_zip_hoists_pack_folder_and_renames_cart(tmp_path):
     plain = tmp_path / "plain"
     written = _safe_extract_zip(zip_path, plain)
     assert (plain / "Sonic 2 (MSU-MD)" / "Sonic 2 (MSU-MD).srm").exists()
+
+
+def test_archive_install_reports_phases_and_unpacks_onto_target(tmp_path, monkeypatch):
+    import rom_installer
+
+    target = tmp_path / "card" / "Game (USA) [Restored]"
+    plan = rom_installer.InstallPlan(
+        rom_id="SLUS00001",
+        display_name="Game (USA)",
+        system="PS1",
+        source_filename="Game (USA) [Restored].chd",
+        target_path=target,
+        extract_format="psio",
+        extract_archive=True,
+        target_is_directory=True,
+    )
+
+    def fake_download(_plan, tmp_path_, progress_callback=None, status_callback=None):
+        status_callback("Converting on server")
+        status_callback("Downloading")
+        with zipfile.ZipFile(tmp_path_, "w") as zf:
+            zf.writestr("Game (USA).bin", b"x" * 3_000_000)
+            zf.writestr("Game (USA).cu2", b"cu2")
+        progress_callback(10, 10)
+
+    monkeypatch.setattr(rom_installer, "_download_rom", fake_download)
+    events: list = []
+    rom_installer.install_rom(
+        plan,
+        progress_callback=lambda d, t: events.append((d, t)),
+        status_callback=lambda s: events.append(s),
+    )
+
+    assert [e for e in events if isinstance(e, str)] == [
+        "Converting on server",
+        "Downloading",
+        "Copying to device",
+        "Fetching cover",
+    ]
+    copy = events[events.index("Copying to device") + 1 : events.index("Fetching cover")]
+    # Copy progress counts the unpacked bytes, ends at the total, never drops.
+    assert copy[-1] == (3_000_003, 3_000_003)
+    assert [d for d, _ in copy] == sorted(d for d, _ in copy)
+    assert (target / "Game (USA).bin").stat().st_size == 3_000_000

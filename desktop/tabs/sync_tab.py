@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressDialog,
-    QHeaderView,
     QMenu,
     QTableWidget,
     QVBoxLayout,
@@ -32,6 +31,7 @@ from config import (
 )
 from systems import MEGA_EVERDRIVE_CD_SYSTEMS
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 
 _PS_TITLE_ID_RE = re.compile(r"^[A-Z]{4}\d{5}$")
@@ -162,7 +162,9 @@ class CatalogLoadWorker(QThread):
 class GameInstallWorker(QThread):
     """Install one game (every disc) using the ROM installer's own logic."""
 
-    progress = pyqtSignal(int, int)
+    # qint64: byte counts pass 2 GB on multi-disc sets and a 32-bit int wraps.
+    progress = pyqtSignal("qint64", "qint64")
+    phase = pyqtSignal(str)
     item_started = pyqtSignal(int, int, str)
     finished_all = pyqtSignal(int, int, list, list)  # ok, fail, paths, errors
 
@@ -181,7 +183,10 @@ class GameInstallWorker(QThread):
         for idx, plan in enumerate(self.plans, 1):
             self.item_started.emit(idx, total, plan.display_name)
             try:
-                paths.extend(str(p) for p in install_rom(plan, self.progress.emit))
+                paths.extend(
+                    str(p)
+                    for p in install_rom(plan, self.progress.emit, self.phase.emit)
+                )
                 ok += 1
             except Exception as exc:
                 fail += 1
@@ -426,12 +431,7 @@ class SyncTab(QWidget):
                 "Install Game",
             ]
         )
-        self.table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.Stretch
-        )
+        flexible_columns(self.table, fill={1: 3, 3: 2})
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -964,14 +964,20 @@ class SyncTab(QWidget):
             )
         )
         self._install_worker.progress.connect(self._on_install_progress)
+        self._install_worker.phase.connect(self._on_install_phase)
         self._install_worker.finished_all.connect(self._on_install_finished)
         self._install_worker.start()
+
+    def _on_install_phase(self, phase: str):
+        self._install_phase = phase
+        self.status_label.setText(f"{phase}…")
 
     def _on_install_progress(self, downloaded: int, total: int):
         if total > 0:
             pct = int(downloaded * 100 / total)
+            phase = getattr(self, "_install_phase", "Installing")
             self.status_label.setText(
-                f"Installing… {downloaded // (1024 * 1024)} MB / "
+                f"{phase}… {downloaded // (1024 * 1024)} MB / "
                 f"{total // (1024 * 1024)} MB ({pct}%)"
             )
 
