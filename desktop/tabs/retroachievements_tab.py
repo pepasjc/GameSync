@@ -12,29 +12,30 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 import retroachievements as ra
+import theme
 from config import SYSTEM_CHOICES, get_retroachievements_credentials
 from shared.ra_hash import ra_hash_supported
+from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 _STATUS_COLORS = {
-    ra.STATUS_SUPPORTED: QColor(198, 239, 206),
-    ra.STATUS_REGISTERED: QColor(221, 235, 247),
-    ra.STATUS_NOT_FOUND: QColor(255, 199, 206),
-    ra.STATUS_UNSUPPORTED: QColor(255, 235, 156),
-    ra.STATUS_NO_SYSTEM: QColor(255, 235, 156),
-    ra.STATUS_ERROR: QColor(255, 199, 206),
+    ra.STATUS_SUPPORTED: theme.tint(theme.OK),
+    ra.STATUS_REGISTERED: theme.tint(theme.INFO),
+    ra.STATUS_NOT_FOUND: theme.tint(theme.ERR),
+    ra.STATUS_UNSUPPORTED: theme.tint(theme.WARN),
+    ra.STATUS_NO_SYSTEM: theme.tint(theme.WARN),
+    ra.STATUS_ERROR: theme.tint(theme.ERR),
 }
 
 _COLUMNS = ("File", "System", "Kind", "RetroAchievements", "Game", "Achievements", "RA ID", "Hash", "Detail")
@@ -175,12 +176,8 @@ class RetroAchievementsTab(QWidget):
         self.table.setHorizontalHeaderLabels(_COLUMNS)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSortingEnabled(True)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(_COL_FILE, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(_COL_GAME, QHeaderView.ResizeMode.Stretch)
-        for col in (_COL_SYSTEM, _COL_KIND, _COL_STATUS, _COL_ACHIEVEMENTS, _COL_ID):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        make_sortable(self.table)
+        flexible_columns(self.table, fill={_COL_GAME: 3, _COL_FILE: 2})
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.cellDoubleClicked.connect(self._open_game_page)
@@ -268,7 +265,10 @@ class RetroAchievementsTab(QWidget):
     def _populate_table(self):
         entries = self._visible_entries()
         positions = {id(e): i for i, e in enumerate(self._entries)}
-        self.table.setSortingEnabled(False)
+        with sorting_suspended(self.table):
+            self._fill_table(entries, positions)
+
+    def _fill_table(self, entries: list[ra.RaScanEntry], positions: dict[int, int]):
         self.table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             values = [
@@ -284,14 +284,13 @@ class RetroAchievementsTab(QWidget):
             ]
             color = _STATUS_COLORS.get(entry.status)
             for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
+                item = SortableItem(value)
                 item.setData(Qt.ItemDataRole.UserRole, positions[id(entry)])
                 if col == _COL_FILE:
                     item.setToolTip(str(entry.path))
                 if color is not None and col == _COL_STATUS:
                     item.setBackground(color)
                 self.table.setItem(row, col, item)
-        self.table.setSortingEnabled(True)
 
     def _entry_at(self, row: int) -> ra.RaScanEntry | None:
         item = self.table.item(row, _COL_FILE)

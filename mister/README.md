@@ -27,7 +27,7 @@ Python, uploads it, and then runs the client's own selftest **on the device**, s
 a reported success is a verified one:
 
 ```
-GameSync 0.5.4 selftest
+GameSync 0.5.5 selftest
   python                 3.9.6 on linux
   shared rules           ok (GBA_zelda_minish_cap_usa)
   saturn format          ok
@@ -71,9 +71,17 @@ ROM_TARGET=sd
 | `ROM_TARGET` | `sd` or `usb` — where downloaded ROMs are installed |
 | `OVERSCAN_X` / `OVERSCAN_Y` | percent of each edge kept clear, for CRTs |
 | `BUTTONS` | `action=code` pairs overriding the button map |
+| `UI_STYLE` | `auto` (default), `dense` or `classic` — see below |
 
 `OVERSCAN_*` and `BUTTONS` are written by the client — Settings → **Adjust
 screen** and **Remap buttons** — and are not meant to be typed by hand.
+
+`UI_STYLE` picks the look. `dense` is a text-mode grid of 8x8 glyphs in
+10-line rows, the style of DreamSTer's launcher: about 18 rows at 240p, where
+`classic` (FreeType, larger rows) fits 8. The glyphs scale by whole pixels, so
+640x480 doubles the lines, 720p is 2x2 and 1080p 3x3. `auto` is dense on a
+240p display and classic on a monitor. Settings → **UI style** cycles through
+the three and applies at once.
 
 Edit it on the device, or set it from the installer with `--server-url` and
 `--api-key`. Values may be quoted; blank lines and `#` comments are ignored.
@@ -115,7 +123,10 @@ toast and shows up on Installed. Closing the app mid-download is safe: the
 Y opens a search: an on-screen keyboard driven by the pad (a USB keyboard types
 straight in), Y again or OK applies it. Every word has to appear in the name,
 in any order, and the search stacks with the system filter; the header shows
-the active search and SELECT clears it. The system and row you were on are
+the active search and SELECT clears it. X (Square on a PlayStation pad)
+toggles **RA only**: just the games with a RetroAchievements set - `RA?`
+disc matches included - with the L1/R1 stops narrowed to systems that have
+one; X again shows everything. The system and row you were on are
 remembered across runs, so the tab reopens where you left it. A forced refresh
 of the catalog - "I changed the server's library" - lives on the **Settings**
 tab. On **Downloads**, A retries a failed row (or starts a stopped queue),

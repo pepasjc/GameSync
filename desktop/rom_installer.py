@@ -13,6 +13,7 @@ from typing import Callable, Iterable
 import requests
 
 from config import get_api_headers, get_base_url, load_config
+import psio_cover
 from openmenu_image import GDI_LINE_RE
 from systems import (
     MISTER_CD_SYSTEMS,
@@ -49,9 +50,8 @@ ARCHIVE_EXTRACT_FORMATS = {"cue", "psio", "gdi", "cci", "folder"}
 # cue / chd each disc stays its own file.
 COMBINED_DISC_FORMATS = {"psio", "eboot"}
 _DISC_TAG_RE = re.compile(
-    r"\s*[\(\[]\s*Dis[ck]\s*\d+(?:\s*of\s*\d+)?\s*[\)\]]", re.IGNORECASE
+    r"\s*[\(\[]\s*Dis[ck]\s*(\d+)(?:\s*of\s*\d+)?\s*[\)\]]", re.IGNORECASE
 )
-_BRACKET_TAG_RE = re.compile(r"\s*\[[^\]]*\]")
 DISC_CUE_SYSTEMS = {
     "PS1",
     "PSX",
@@ -172,6 +172,9 @@ class InstallPlan:
     # MSU-MD cart as ``cart.rom``.  Empty / None for everything else.
     bundle_kind: str = ""
     rom_rename: str | None = None
+    # PSIO: catalog title id, tried after the BIN's own serial when looking
+    # up the folder's cover.bmp (``psio_cover``).
+    cover_serial: str = ""
 
     @property
     def format_label(self) -> str:
@@ -384,6 +387,42 @@ def strip_disc_tag(name: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def _split_rom_ext(value: str) -> tuple[str, str]:
+    """Split a trailing recognised ROM/disc extension from *value*.
+
+    Unlike ``Path.stem`` / ``Path.suffix``, version or translation tags such as
+    ``[T-En by Aishsha v1.1]`` are preserved because ``.1]`` is not a ROM
+    extension.
+    """
+    text = str(value or "").strip()
+    suffix = Path(text).suffix
+    if suffix.lower() in _FOLDER_NAME_STRIP_EXTS:
+        return text[: -len(suffix)], suffix.lower()
+    return text, ""
+
+
+def _extract_disc_number(name: str) -> int:
+    """Return the disc number from a ``(Disc N)`` / ``[Disk N of M]`` tag, or 0."""
+    m = _DISC_TAG_RE.search(str(name or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _disc_source_label(rom: dict) -> str:
+    """Return the label carrying this row's ``(Disc N)`` tag, preferring filename.
+
+    The server's DAT normalizer strips hack/translation tags (such as
+    ``[Restored]`` or ``[T-En ...]``) from ``name`` while ``filename`` keeps
+    them, so ``filename`` is authoritative when it carries a disc tag.
+    """
+    filename = str(rom.get("filename") or "").strip()
+    if filename and _DISC_TAG_RE.search(filename):
+        return filename
+    name = str(rom.get("name") or "").strip()
+    if name and _DISC_TAG_RE.search(name):
+        return name
+    return ""
+
+
 def _ascii_only(value: str) -> str:
     """Best-effort ASCII: decompose accents, drop combining marks, drop the rest.
 
@@ -396,16 +435,26 @@ def _ascii_only(value: str) -> str:
 
 
 def clean_ps1_title(name: str) -> str:
-    """PSIO install folder name: drop disc tags and ``[..]`` tags (translation /
-    dump flags) but keep region parens like ``(USA)``.  Strips non-ASCII bytes
-    and caps at ``PSIO_MAX_NAME`` so PSIO's menu can list the folder.  Mirrors
-    the on-disk PSIO convention where the game folder is the bare title."""
+    """PSIO install folder name: drop disc tags, keep region parens like
+    ``(USA)`` and ``[..]`` tags (``[Restored]``, ``[T-En ...]``) so two
+    editions of one game install side by side.  Strips non-ASCII bytes and
+    caps at ``PSIO_MAX_NAME`` so PSIO's menu can list the folder.
+
+    Over the cap, the title before the first ``(``/``[`` is shortened first so
+    the tags that tell editions apart survive; only when the tags alone are
+    too long is the end cut off."""
     cleaned = _DISC_TAG_RE.sub("", str(name or ""))
-    cleaned = _BRACKET_TAG_RE.sub("", cleaned)
     cleaned = _ascii_only(cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ._")
     if len(cleaned) > PSIO_MAX_NAME:
-        cleaned = cleaned[:PSIO_MAX_NAME].rstrip(" ._")
+        split = re.search(r"\s[\(\[]", cleaned)
+        if split:
+            title, tags = cleaned[: split.start()], cleaned[split.start():]
+            room = PSIO_MAX_NAME - len(tags)
+            if room >= 12:
+                cleaned = title[:room].rstrip(" ._-") + tags
+        if len(cleaned) > PSIO_MAX_NAME:
+            cleaned = cleaned[:PSIO_MAX_NAME].rstrip(" ._")
     return cleaned or "game"
 
 
@@ -415,97 +464,112 @@ def group_multidisc_roms(
     system: str,
     override_format: str = "",
 ) -> list[dict]:
-    """Collapse multi-disc PS1 groups into one catalog entry per game.
+    """Collapse multi-disc sets into one catalog entry per distinct release.
 
     Two cases collapse:
 
     * the effective install format produces a single combined output (see
-      ``COMBINED_DISC_FORMATS``) — the merged entry keeps the group's
-      ``primary_rom_id`` as its ``rom_id`` and one request returns the whole
-      set (the server groups siblings by title_id);
+      ``COMBINED_DISC_FORMATS``) — the merged entry keeps Disc 1's real
+      ``rom_id`` so one request returns the set (the server groups siblings
+      by title_id + variant);
     * folder-per-game CD devices (MiSTer CD cores, Super SD System 3) — each
       disc stays its own file, but they install side by side into one
       disc-tag-free game folder.  The entry is flagged ``install_members``
       so the installer expands it back into one plan per disc.
 
-    A synthetic ``disc_members`` list and ``disc_total`` are attached for
-    display.  Single-disc / non-collapsing rows pass through unchanged and
+    Grouping keys on the disc-tag-stripped release name (preserving region,
+    revision, translation and hack tags like ``[Restored]`` or ``(Rev 1)``),
+    never blindly on ``primary_rom_id`` alone, so multiple editions that share
+    one serial stay separate multi-disc games.
+
+    A bucket only collapses when it spans at least two distinct disc numbers;
+    single-disc, lone-disc and non-collapsing rows pass through unchanged and
     keep their original order.
     """
-    result: list[dict] = []
-    aggregates: dict[str, dict] = {}
     device_type = str(profile.get("device_type", "")).strip()
     system_up = (system or "").upper()
     # Devices that install each disc as its own file into one shared game folder.
     cd_folder_device = (
         device_type == "MiSTer" and system_up in MISTER_CD_SYSTEMS
     ) or (device_type == SUPERSD3_DEVICE and system_up in SUPERSD3_CD_SYSTEMS)
+
+    buckets: dict[tuple, list[dict]] = {}
+    bucket_meta: dict[tuple, tuple[bool, str]] = {}
+    entries: list[tuple[str, object]] = []
+
     for rom in roms:
         try:
             fmt = choose_extract_format(profile, rom, system, override_format)
         except Exception:
             fmt = None
-        total = int(rom.get("disc_total") or 1)
-        primary = str(rom.get("primary_rom_id") or "")
-        has_disc_tag = bool(
-            _DISC_TAG_RE.search(str(rom.get("filename") or rom.get("name") or ""))
-        )
         combined = fmt in COMBINED_DISC_FORMATS
-        # The server only computes disc groups (primary_rom_id / disc_total)
-        # for PS1, so a Saturn or Mega CD set arrives as unrelated rows.  For
-        # a device that installs discs side by side, the disc tag in the
-        # filename is enough: rows of one title whose names match once the
-        # tag is stripped are the same game.  Different dumps keep different
-        # stripped names, so they stay apart.
-        group_key = primary
-        if cd_folder_device and has_disc_tag and not (total > 1 and primary):
-            title_key = str(rom.get("title_id") or "").strip()
-            stripped = strip_disc_tag(
-                Path(str(rom.get("filename") or rom.get("name") or "")).stem
-            )
-            if title_key and stripped:
-                group_key = f"{title_key}|{stripped}"
-        if (combined or cd_folder_device) and has_disc_tag and group_key:
-            primary = group_key
-            agg = aggregates.get(primary)
-            if agg is None:
-                agg = dict(rom)
-                agg["rom_id"] = primary
-                agg["disc_members"] = []
-                if not combined:
-                    # Discs install individually into the shared game folder.
-                    agg["install_members"] = True
-                aggregates[primary] = agg
-                result.append(agg)
-            agg["disc_members"].append(rom)
-        else:
-            result.append(rom)
+        disc_source = _disc_source_label(rom) if (combined or cd_folder_device) else ""
+        if not disc_source:
+            entries.append(("raw", rom))
+            continue
 
-    for agg in aggregates.values():
-        # Systems without server-side disc metadata have no disc_index, so
-        # fall back to the filename to keep Disc 1 first.
+        stem, ext = _split_rom_ext(disc_source)
+        stripped = strip_disc_tag(stem)
+        if not stripped:
+            entries.append(("raw", rom))
+            continue
+
+        row_system = (str(rom.get("system") or "") or system_up).upper()
+        if combined:
+            # Combined server formats (PSIO / EBOOT) stitch siblings on the
+            # server by title_id; require a server group/title id so we never
+            # collapse rows the server cannot stitch together.
+            server_id = str(rom.get("title_id") or rom.get("primary_rom_id") or "").strip()
+            if not server_id:
+                entries.append(("raw", rom))
+                continue
+            group_key: tuple = ("combined", row_system, server_id, stripped.casefold(), ext)
+        else:
+            group_key = ("folder", row_system, stripped.casefold(), ext)
+
+        if group_key not in buckets:
+            buckets[group_key] = []
+            bucket_meta[group_key] = (combined, stripped)
+            entries.append(("group", group_key))
+        buckets[group_key].append(rom)
+
+    result: list[dict] = []
+    for kind, payload in entries:
+        if kind == "raw":
+            result.append(payload)  # type: ignore[arg-type]
+            continue
+
+        group_key = payload  # type: ignore[assignment]
+        members = buckets[group_key]
+        distinct_discs = {
+            _extract_disc_number(_disc_source_label(m)) for m in members
+        }
+        if len(members) < 2 or len(distinct_discs) < 2:
+            result.extend(members)
+            continue
+
+        combined, stripped = bucket_meta[group_key]
         members = sorted(
-            agg["disc_members"],
+            members,
             key=lambda r: (
+                _extract_disc_number(_disc_source_label(r)),
                 int(r.get("disc_index") or 0),
                 str(r.get("filename") or ""),
             ),
         )
-        primary_member = next(
-            (m for m in members if str(m.get("rom_id")) == str(agg["rom_id"])),
-            members[0],
-        )
-        if agg.get("install_members"):
-            # The group key is synthetic for filename-grouped sets; keep a
-            # real rom_id on the row so anything reading it still works.
-            agg["rom_id"] = primary_member.get("rom_id") or agg["rom_id"]
+        primary_member = members[0]
+        agg = dict(primary_member)
+        agg["rom_id"] = primary_member.get("rom_id") or primary_member.get("title_id") or ""
         agg["disc_members"] = members
         agg["disc_total"] = len(members)
         agg["size"] = sum(int(m.get("size") or 0) for m in members)
         agg["filename"] = primary_member.get("filename") or agg.get("filename")
-        agg["name"] = strip_disc_tag(
-            primary_member.get("name") or primary_member.get("filename") or ""
-        )
+        agg["name"] = stripped
+        if not combined:
+            # Discs install individually into the shared game folder.
+            agg["install_members"] = True
+        result.append(agg)
+
     return result
 
 
@@ -567,10 +631,7 @@ def safe_folder_name(value: str) -> str:
     A trailing extension is dropped only when it is a recognised ROM/disc
     extension, so names ending in a version tag keep their final segment.
     """
-    text = str(value or "download").strip()
-    suffix = Path(text).suffix
-    if suffix.lower() in _FOLDER_NAME_STRIP_EXTS:
-        text = text[: -len(suffix)]
+    text, _ = _split_rom_ext(value or "download")
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text.strip())
     text = re.sub(r"\s+", " ", text).strip(" .")
     return text or "download"
@@ -1183,11 +1244,25 @@ def build_install_plan(
     )
 
     if extract in ARCHIVE_EXTRACT_FORMATS or bool(rom.get("is_bundle")):
-        # PSIO installs into a bare game folder (translation/disc tags stripped);
-        # the server already names the BIN/CU2 inside it.
-        folder_name = clean_ps1_title(display_name) if extract == "psio" else display_name
+        # PSIO installs into one folder per edition: disc tags stripped, but
+        # ``[Restored]`` / ``[T-En ...]`` kept, so a hack and the original
+        # don't overwrite each other.  The server's catalog name drops those
+        # tags; the filename keeps them.  The server names the BIN/CU2 inside.
+        folder_name = display_name
+        if extract == "psio":
+            folder_source = (
+                display_name
+                if rom.get("is_bundle") or not rom.get("filename")
+                else _split_rom_ext(filename)[0]
+            )
+            folder_name = clean_ps1_title(folder_source)
         if cd_game_folder:
-            folder_name = strip_disc_tag(display_name)
+            folder_source = (
+                display_name
+                if rom.get("is_bundle") or not rom.get("filename")
+                else _split_rom_ext(filename)[0]
+            )
+            folder_name = strip_disc_tag(folder_source)
         target_dir = target_root / safe_folder_name(folder_name)
         return InstallPlan(
             rom_id=rom_id,
@@ -1202,10 +1277,11 @@ def build_install_plan(
             mister_ssh=remote_ssh,
             bundle_kind=bundle_kind,
             rom_rename=rom_rename,
+            cover_serial=str(rom.get("title_id") or "") if extract == "psio" else "",
         )
 
     if cd_game_folder:
-        game_folder = safe_folder_name(strip_disc_tag(Path(target_filename).stem))
+        game_folder = safe_folder_name(strip_disc_tag(_split_rom_ext(target_filename)[0]))
         target_root = target_root / game_folder
 
     return InstallPlan(
@@ -1247,6 +1323,7 @@ def _safe_extract_zip(
     target_dir: Path,
     bundle_kind: str = "",
     rom_rename: str | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[Path]:
     """Unpack a downloaded bundle into ``target_dir``.
 
@@ -1272,6 +1349,7 @@ def _safe_extract_zip(
             )
         else:
             layout = [(i.filename, i.filename) for i in infos]
+        planned = []
         for member, rel in layout:
             info = zf.getinfo(member)
             destination = (target_dir / rel).resolve()
@@ -1279,10 +1357,23 @@ def _safe_extract_zip(
                 destination.relative_to(target_root)
             except ValueError as exc:
                 raise ValueError(f"Refusing unsafe ZIP member: {info.filename}") from exc
+            planned.append((info, destination))
+        total = sum(info.file_size for info, _ in planned)
+        done = 0
+        for info, destination in planned:
             destination.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(destination, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    done += len(chunk)
+                    if progress_callback:
+                        progress_callback(done, total)
             written.append(destination)
+    if progress_callback:
+        progress_callback(total, total)
     return written
 
 
@@ -1303,70 +1394,53 @@ def _install_tmp_dir() -> Path | None:
     return path
 
 
-def _copy_tree_with_progress(
-    src_root: Path,
-    dst_root: Path,
-    progress_callback: Callable[[int, int], None] | None = None,
-) -> list[Path]:
-    """Copy every file under ``src_root`` into ``dst_root``, reporting bytes."""
-    files = [p for p in sorted(src_root.rglob("*")) if p.is_file()]
-    total = sum(p.stat().st_size for p in files)
-    copied = 0
-    written: list[Path] = []
-    for src in files:
-        dest = dst_root / src.relative_to(src_root)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(src, "rb") as sfh, open(dest, "wb") as dfh:
-            while True:
-                chunk = sfh.read(1024 * 1024)
-                if not chunk:
-                    break
-                dfh.write(chunk)
-                copied += len(chunk)
-                if progress_callback:
-                    progress_callback(copied, total)
-        shutil.copystat(src, dest)
-        written.append(dest)
-    if progress_callback:
-        progress_callback(total, total)
-    return written
-
-
 def _install_archive_local(
     plan: InstallPlan,
     target: Path,
     progress_callback: Callable[[int, int], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
-    """Download and unzip on local disk, then copy the result to the target.
+    """Download the zip to local disk, then unpack it straight onto the target.
 
-    Unzipping straight onto an SD card is slow — many small random writes on
-    slow flash, and the zip itself is written and re-read there.  Staging in a
-    temp dir keeps the card down to one sequential copy pass.
+    The zip itself never touches the card (it would be written and re-read
+    there); each member is written to the target once, sequentially, in
+    1 MB chunks.
     """
     with tempfile.TemporaryDirectory(
         prefix="3dssync-rom-", dir=_install_tmp_dir()
     ) as td:
-        tmp_dir = Path(td)
-        zip_path = tmp_dir / "download.zip"
-        _download_rom(plan, zip_path, progress_callback)
-
-        extract_dir = (tmp_dir / "extracted").resolve()
-        _safe_extract_zip(zip_path, extract_dir, plan.bundle_kind, plan.rom_rename)
-        zip_path.unlink(missing_ok=True)  # free the space before the copy
-
+        zip_path = Path(td) / "download.zip"
+        _download_rom(plan, zip_path, progress_callback, status_callback)
+        _report_status(status_callback, "Copying to device")
         target.mkdir(parents=True, exist_ok=True)
-        return _copy_tree_with_progress(extract_dir, target, progress_callback)
+        return _safe_extract_zip(
+            zip_path, target, plan.bundle_kind, plan.rom_rename, progress_callback
+        )
+
+
+def _report_status(status_callback: Callable[[str], None] | None, text: str) -> None:
+    if status_callback:
+        status_callback(text)
 
 
 def _download_rom(
     plan: InstallPlan,
     tmp_path: Path,
     progress_callback: Callable[[int, int], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> None:
-    """Stream the (optionally server-converted) ROM into ``tmp_path``."""
+    """Stream the (optionally server-converted) ROM into ``tmp_path``.
+
+    With an ``extract`` format the server converts before it sends the first
+    byte, which takes minutes for a multi-disc PS1 game; the status says so.
+    """
     params = {}
     if plan.extract_format:
         params["extract"] = plan.extract_format
+    _report_status(
+        status_callback,
+        "Converting on server" if plan.extract_format else "Waiting for server",
+    )
     downloaded = 0
     with requests.get(
         f"{get_base_url()}/api/v1/roms/{plan.rom_id}",
@@ -1385,6 +1459,7 @@ def _download_rom(
                 f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
             )
         total = int(resp.headers.get("Content-Length", "0") or 0)
+        _report_status(status_callback, "Downloading")
         with open(tmp_path, "wb") as fh:
             for chunk in resp.iter_content(chunk_size=256 * 1024):
                 if not chunk:
@@ -1453,6 +1528,7 @@ def _prepare_mister_usb_game_dir(ssh, sys_dir: PurePosixPath) -> None:
 def _install_rom_mister_remote(
     plan: InstallPlan,
     progress_callback: Callable[[int, int], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
     """Download to a local temp file, then push to the MiSTer over SFTP.
 
@@ -1463,8 +1539,9 @@ def _install_rom_mister_remote(
     with tempfile.TemporaryDirectory(prefix="3dssync-rom-") as td:
         tmp_dir = Path(td)
         tmp_path = tmp_dir / f"{safe_folder_name(target.name)}.download"
-        _download_rom(plan, tmp_path, progress_callback)
+        _download_rom(plan, tmp_path, progress_callback, status_callback)
 
+        _report_status(status_callback, "Uploading to MiSTer")
         ssh = _mister_ssh_client(plan.mister_ssh)
         with ssh:
             if plan.mister_remote == "usb":
@@ -1495,13 +1572,22 @@ def _install_rom_mister_remote(
 def install_rom(
     plan: InstallPlan,
     progress_callback: Callable[[int, int], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
+    """Install one plan.  ``progress_callback(done, total)`` reports bytes of
+    the current phase; ``status_callback(text)`` names the phase ("Converting
+    on server", "Downloading", "Copying to device", ...)."""
     if plan.mister_remote:
-        return _install_rom_mister_remote(plan, progress_callback)
+        return _install_rom_mister_remote(plan, progress_callback, status_callback)
 
     target = plan.target_path
     if plan.extract_archive:
-        written = _install_archive_local(plan, target, progress_callback)
+        written = _install_archive_local(plan, target, progress_callback, status_callback)
+        if plan.extract_format == "psio":
+            _report_status(status_callback, "Fetching cover")
+            cover = psio_cover.install_cover(target, [plan.cover_serial])
+            if cover is not None:
+                written.append(cover)
         if plan.gdemu_name:
             written.extend(_finish_gdemu_install(target, plan.gdemu_name))
         return written
@@ -1510,7 +1596,7 @@ def install_rom(
     tmp_parent.mkdir(parents=True, exist_ok=True)
     tmp_path = tmp_parent / f".{safe_folder_name(target.name)}.part"
 
-    _download_rom(plan, tmp_path, progress_callback)
+    _download_rom(plan, tmp_path, progress_callback, status_callback)
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1709,6 +1795,25 @@ def sanitize_installed_files(profile: dict, system: str) -> list[tuple[str, str]
     return renames
 
 
+def add_missing_psio_covers(profile: dict, system: str) -> list[tuple[str, str]]:
+    """Give every PSIO game folder without a ``cover.bmp`` one, looked up by
+    the serial in its first BIN.  Returns ``(folder, "cover.bmp added")``
+    records; folders with no known cover are left as they are."""
+    added: list[tuple[str, str]] = []
+    if str(system or "").upper() not in {"PS1", "PSX"}:
+        return added
+    try:
+        root = resolve_profile_rom_folder(profile, system)
+    except Exception:
+        return added
+    if not root.is_dir():
+        return added
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and psio_cover.install_cover(child) is not None:
+            added.append((str(child), f"{psio_cover.COVER_NAME} added"))
+    return added
+
+
 _OPL_SERIAL_PREFIX_RE = re.compile(r"^[A-Z]{4}_\d{3}\.\d{2}\.")
 
 
@@ -1836,10 +1941,23 @@ def sort_gdemu_folders(root: Path) -> list[tuple[str, str]]:
     folder order — so putting the games in alphabetical order on the card is
     what puts them in alphabetical order in the menu.
 
+    Returns ``[(old folder, new folder)]`` for the folders that moved.
+    """
+    return renumber_gdemu_folders(
+        root, key=lambda folder: gdemu_sort_key(_gdemu_game_label(folder))
+    )
+
+
+def renumber_gdemu_folders(root: Path, key=None) -> list[tuple[str, str]]:
+    """Renumber the game folders contiguously from ``02``.
+
+    ``key`` orders the games (it is given each folder's path); without one the
+    current order is kept, which just closes the gaps a deleted game leaves.
+
     Folder ``01`` is left where it is: that is the menu disc, and every manager
     expects it at ``01``.  Renumbering happens in two phases (each mover parks
     under a temporary name first) because a folder can only be renamed onto a
-    name nothing else holds, and a sort usually shifts every number at once.
+    name nothing else holds, and a renumber usually shifts every number at once.
 
     Returns ``[(old folder, new folder)]`` for the folders that moved.
     """
@@ -1851,8 +1969,6 @@ def sort_gdemu_folders(root: Path) -> list[tuple[str, str]]:
         for number, folder in numbered_folders(root)
         if int(number) != int(GDEMU_MENU_FOLDER)
     ]
-    if not games:
-        return []
 
     leftovers = [d for d in root.glob(f"{GDEMU_SORT_TMP_PREFIX}*") if d.is_dir()]
     if leftovers:
@@ -1868,8 +1984,10 @@ def sort_gdemu_folders(root: Path) -> list[tuple[str, str]]:
             used.add(next_free)
             games.append((target.name, target))
         games.sort(key=lambda item: int(item[0]))
+    if not games:
+        return []
 
-    ordered = sorted(games, key=lambda item: gdemu_sort_key(_gdemu_game_label(item[1])))
+    ordered = sorted(games, key=lambda item: key(item[1])) if key else games
     desired = {
         old_number: gdemu_folder_name(index)
         for index, (old_number, _folder) in enumerate(
@@ -1969,7 +2087,9 @@ def repair_installed_files(profile: dict, system: str) -> list[tuple[str, str]]:
     if device_type == "OPL":
         return repair_opl_popstarter(profile, system)
     if device_type == "PSIO":
-        return sanitize_installed_files(profile, system)
+        changes = sanitize_installed_files(profile, system)
+        changes.extend(add_missing_psio_covers(profile, system))
+        return changes
     if device_type in {d.upper() for d in GDEMU_DEVICE_TYPES}:
         return repair_gdemu_card(profile, system or "DC")
     return []

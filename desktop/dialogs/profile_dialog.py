@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -27,6 +26,7 @@ from PyQt6.QtCore import Qt
 from config import DEVICE_TYPES, SYSTEM_CHOICES
 from rom_installer import ROM_FORMAT_LABELS, ROM_FORMAT_OPTIONS
 from systems import SAVE_EXT_CHOICES, SYSTEM_DEFAULT_SAVE_EXT
+from table_columns import flexible_columns
 
 
 # ---------------------------------------------------------------------------
@@ -584,17 +584,11 @@ class ProfileDialog(QDialog):
                 "ROM Folder Override",
             ]
         )
-        hdr = self.systems_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self.systems_table.setColumnWidth(0, 28)
-        self.systems_table.setColumnWidth(1, 90)
-        self.systems_table.setColumnWidth(2, 170)
-        self.systems_table.setColumnWidth(3, 150)
+        flexible_columns(
+            self.systems_table,
+            fill={4: 1, 5: 1},
+            widths={0: 28, 1: 90, 2: 170, 3: 150},
+        )
         self.systems_table.setItemDelegateForColumn(2, SaveExtDelegate(self, self))
         self.systems_table.setItemDelegateForColumn(3, RomFormatDelegate(self))
         self.systems_table.setSelectionBehavior(

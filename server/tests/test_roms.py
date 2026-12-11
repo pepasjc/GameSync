@@ -1573,9 +1573,11 @@ class TestRomCatalog:
             with zf_mod.ZipFile(io.BytesIO(resp.content)) as zf:
                 assert sorted(zf.namelist()) == ["Ridge Racer.bin", "Ridge Racer.cu2"]
                 assert zf.read("Ridge Racer.bin") == b"\0" * 2352 * 300
-                assert "01_01 41 00:00:00 00:00:00 00:02:00" in zf.read(
-                    "Ridge Racer.cu2"
-                ).decode("utf-8")
+                # 300 sectors: Cue2cu2 / PSIO Systems Console format, CRLF, no final newline
+                assert zf.read("Ridge Racer.cu2") == (
+                    b"ntracks 1\r\nsize      00:04:00\r\ndata1     00:02:00\r\n"
+                    b"\r\ntrk end   00:05:75"
+                )
         finally:
             settings.rom_dir = original
             rom_scanner._catalog = None
@@ -1611,6 +1613,46 @@ class TestRomCatalog:
         # Real two-disc set: total 2, shared primary.
         assert meta["SCUS94163"] == (1, 2, "SCUS94163")
         assert meta["SCUS94163__d2"] == (2, 2, "SCUS94163")
+
+    def test_ps1_disc_groups_split_same_serial_editions(self, monkeypatch):
+        """Two multi-disc editions sharing one PS1 serial (e.g. vanilla vs
+        [Restored]) must form two separate 2-disc sets, not one 4-disc set."""
+        from app.routes import roms as roms_mod
+        from app.routes.roms import _ps1_compute_disc_groups, _ps1_disc_siblings
+
+        class _E:
+            def __init__(self, rom_id, title_id, filename):
+                self.rom_id = rom_id
+                self.title_id = title_id
+                self.filename = filename
+                self.system = "PS1"
+
+        entries = [
+            _E("SCUS94457", "SCUS94457", "Grandia (USA) (Disc 1).chd"),
+            _E("SCUS94457__d2", "SCUS94457", "Grandia (USA) (Disc 2).chd"),
+            _E("SCUS94457__r1", "SCUS94457", "Grandia (USA) (Disc 1) [Restored].chd"),
+            _E("SCUS94457__r2", "SCUS94457", "Grandia (USA) (Disc 2) [Restored].chd"),
+        ]
+
+        meta = _ps1_compute_disc_groups(entries)
+        assert meta["SCUS94457"] == (1, 2, "SCUS94457")
+        assert meta["SCUS94457__d2"] == (2, 2, "SCUS94457")
+        assert meta["SCUS94457__r1"] == (1, 2, "SCUS94457__r1")
+        assert meta["SCUS94457__r2"] == (2, 2, "SCUS94457__r1")
+
+        class _Catalog:
+            def list_all(self):
+                return entries
+
+        monkeypatch.setattr(roms_mod.rom_scanner, "get", lambda: _Catalog())
+        assert [e.rom_id for e in _ps1_disc_siblings(entries[0])] == [
+            "SCUS94457",
+            "SCUS94457__d2",
+        ]
+        assert [e.rom_id for e in _ps1_disc_siblings(entries[2])] == [
+            "SCUS94457__r1",
+            "SCUS94457__r2",
+        ]
 
     def test_ps1_psio_multidisc_flat_layout(
         self, tmp_path, client, auth_headers, monkeypatch
@@ -1791,11 +1833,46 @@ class TestRomCatalog:
         text, refs = _cue_to_cu2_text(cue)
 
         assert refs == [tmp_path / "game.bin"]
-        assert text.splitlines() == [
-            "01_01 41 00:00:00 00:00:00 00:02:00",
-            "02_00 01 00:04:00 00:04:00 00:02:00",
-            "02_01 01 00:06:00 00:04:00 00:02:00",
-        ]
+        # Cue2cu2 format revision 2 (compatibility mode): positions + 2 s, whole
+        # seconds in the MM:SS-1:75 notation, CRLF, no newline after "trk end".
+        assert text == (
+            "ntracks 2\r\n"
+            "size      00:08:00\r\n"
+            "data1     00:02:00\r\n"
+            "pregap02  00:05:75\r\n"
+            "track02   00:07:75\r\n"
+            "\r\n"
+            "trk end   00:09:75"
+        )
+
+    def test_cue_to_cu2_writer_pregap_command(self, tmp_path):
+        """A PREGAP command (pregap not stored in the image) gives a zero-length
+        pregap, as Cue2cu2 does."""
+        from app.routes.roms import _cue_to_cu2_text
+
+        (tmp_path / "game.bin").write_bytes(b"\0" * 2352 * 9000)
+        cue = tmp_path / "game.cue"
+        cue.write_text(
+            "\n".join(
+                [
+                    'FILE "game.bin" BINARY',
+                    "  TRACK 01 MODE2/2352",
+                    "    INDEX 01 00:00:00",
+                    "  TRACK 02 AUDIO",
+                    "    PREGAP 00:02:00",
+                    "    INDEX 01 01:00:00",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        text, _ = _cue_to_cu2_text(cue)
+
+        assert text == (
+            "ntracks 2\r\nsize      02:00:00\r\ndata1     00:02:00\r\n"
+            "pregap02  01:01:75\r\ntrack02   01:01:75\r\n\r\ntrk end   02:01:75"
+        )
 
     def test_ps1_eboot_unconfigured_returns_503(
         self, rom_dir, client, auth_headers
@@ -3012,3 +3089,210 @@ class TestPcfxCatalog:
         # Both discs of one game share the save slot, but stay separate rows.
         assert len({e.title_id for e in discs}) == 1
         assert len({e.rom_id for e in discs}) == 2
+
+
+class TestSatellaviewCatalog:
+    """Satellaview (BS-X) broadcast games are ``.bs`` files, usually kept in
+    the SNES folder beside the carts; they must be catalogued, not skipped."""
+
+    def test_bs_files_in_the_snes_folder_are_indexed(self, tmp_path, monkeypatch):
+        from app.services import rom_db, rom_scanner
+
+        rom_db.init_db(tmp_path)
+        rom_dir = tmp_path / "roms"
+        folder = rom_dir / "snes"
+        folder.mkdir(parents=True)
+        (folder / "BS F-Zero Grand Prix 2 - Practice (Japan) (12-6).bs").write_bytes(b"x" * 64)
+        (folder / "Super Metroid (USA).sfc").write_bytes(b"x" * 64)
+
+        monkeypatch.setattr(settings, "rom_dir", rom_dir)
+        catalog = rom_scanner.RomCatalog()
+        assert catalog.scan(rom_dir, use_crc32=False) == 2
+        names = {e.filename for e in catalog.list_by_system("SNES")}
+        assert "BS F-Zero Grand Prix 2 - Practice (Japan) (12-6).bs" in names
+
+
+# ── Nintendo DS catalog: RA-only filter and ?extract=nds ────────────────────
+
+_NDS_ROM = bytes(range(256)) * 1024  # 256 KB, compresses so DEFLATE is real
+
+
+@pytest.fixture()
+def nds_client(rom_dir, client, auth_headers):
+    from app.services import rom_db, rom_scanner
+
+    original = settings.rom_dir
+    original_interval = settings.rom_scan_interval
+    settings.rom_dir = rom_dir
+    settings.rom_scan_interval = 0
+    rom_db.init_db(settings.save_dir)
+
+    nds = rom_dir / "nds"
+    nds.mkdir()
+    with zipfile.ZipFile(nds / "Alpha Quest (USA).zip", "w",
+                         zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Alpha Quest (USA).nds", _NDS_ROM)
+    with zipfile.ZipFile(nds / "Beta Racer (Europe).zip", "w") as zf:
+        zf.writestr("Beta Racer (Europe).nds", b"B" * 1000)
+        zf.writestr("Beta Racer (Europe) (Rev 1).nds", b"C" * 1000)
+    with zipfile.ZipFile(nds / "Gamma Puzzle (Japan).zip", "w") as zf:
+        zf.writestr("readme.txt", b"no rom here")
+    (nds / "Delta Loose (USA).nds").write_bytes(b"D" * 4096)
+
+    rom_scanner.init(rom_dir)
+    yield client
+
+    settings.rom_dir = original
+    settings.rom_scan_interval = original_interval
+    rom_scanner._catalog = None
+
+
+def _nds_rom_id(client, headers, prefix):
+    roms = client.get("/api/v1/roms?system=NDS", headers=headers).json()["roms"]
+    return next(r for r in roms if r["name"].startswith(prefix))["rom_id"]
+
+
+class TestNdsCatalog:
+    def test_zipped_ds_roms_advertise_nds_without_preferring_it(
+        self, nds_client, auth_headers
+    ):
+        roms = nds_client.get("/api/v1/roms?system=NDS",
+                              headers=auth_headers).json()["roms"]
+        by_name = {r["filename"]: r for r in roms}
+        zipped = by_name["Alpha Quest (USA).zip"]
+        assert zipped["extract_formats"] == ["nds"]
+        assert "extract_format" not in zipped
+        assert "extract_formats" not in by_name["Delta Loose (USA).nds"]
+
+    def test_extract_nds_inflates_the_rom_out_of_the_zip(
+        self, nds_client, auth_headers
+    ):
+        rom_id = _nds_rom_id(nds_client, auth_headers, "Alpha")
+        resp = nds_client.get(f"/api/v1/roms/{rom_id}?extract=nds",
+                              headers=auth_headers)
+        assert resp.status_code == 200
+        assert resp.content == _NDS_ROM
+        assert resp.headers["content-length"] == str(len(_NDS_ROM))
+        assert "Alpha Quest (USA).nds" in resp.headers["content-disposition"]
+
+    def test_extract_nds_head_reports_the_rom_size(self, nds_client, auth_headers):
+        rom_id = _nds_rom_id(nds_client, auth_headers, "Alpha")
+        resp = nds_client.head(f"/api/v1/roms/{rom_id}?extract=nds",
+                               headers=auth_headers)
+        assert resp.status_code == 200
+        assert resp.headers["content-length"] == str(len(_NDS_ROM))
+
+    def test_default_download_is_still_the_zip(self, nds_client, auth_headers):
+        rom_id = _nds_rom_id(nds_client, auth_headers, "Alpha")
+        resp = nds_client.get(f"/api/v1/roms/{rom_id}", headers=auth_headers)
+        assert resp.status_code == 200
+        assert resp.content[:2] == b"PK"
+
+    def test_extract_nds_on_a_loose_rom_streams_it_as_is(
+        self, nds_client, auth_headers
+    ):
+        rom_id = _nds_rom_id(nds_client, auth_headers, "Delta")
+        resp = nds_client.get(f"/api/v1/roms/{rom_id}?extract=nds",
+                              headers=auth_headers)
+        assert resp.status_code == 200
+        assert resp.content == b"D" * 4096
+
+    @pytest.mark.parametrize("prefix,found", [("Beta", 2), ("Gamma", 0)])
+    def test_extract_nds_needs_exactly_one_rom_in_the_zip(
+        self, nds_client, auth_headers, prefix, found
+    ):
+        rom_id = _nds_rom_id(nds_client, auth_headers, prefix)
+        resp = nds_client.get(f"/api/v1/roms/{rom_id}?extract=nds",
+                              headers=auth_headers)
+        assert resp.status_code == 422
+        assert f"found {found}" in resp.text
+
+    def test_attachment_header_survives_non_latin1_names(self):
+        from app.routes import roms
+
+        assert roms._attachment_header("Game (USA).nds") == \
+            'attachment; filename="Game (USA).nds"'
+        header = roms._attachment_header("ポケモン.nds")
+        header.encode("latin-1")  # must not raise
+        assert "filename*=UTF-8''" in header
+
+
+class TestHasRaFilter:
+    def _fake_index(self, monkeypatch, counts):
+        """RA index stub: ``counts`` maps a filename prefix to ra_achievements."""
+        from app.services import ra_index
+
+        def fake_lookup(paths):
+            out = {}
+            for path in paths:
+                name = Path(path).name
+                for prefix, count in counts.items():
+                    if name.startswith(prefix):
+                        out[path] = {"ra_game_id": 1, "ra_achievements": count,
+                                     "ra_title": name, "ra_match": "hash"}
+            return out
+
+        monkeypatch.setattr(ra_index, "lookup", fake_lookup)
+
+    def test_has_ra_keeps_only_games_with_achievements(
+        self, nds_client, auth_headers, monkeypatch
+    ):
+        # Beta is known to RA but has no achievements: no badge, filtered out.
+        self._fake_index(monkeypatch, {"Alpha": 12, "Beta": 0, "Delta": -1})
+        body = nds_client.get("/api/v1/roms?system=NDS&has_ra=true",
+                              headers=auth_headers).json()
+        assert body["has_ra"] is True
+        assert body["total"] == 1
+        assert [r["name"] for r in body["roms"]] == ["Alpha Quest (USA)"]
+        assert body["roms"][0]["ra_achievements"] == 12
+
+    def test_has_ra_false_is_the_complement(
+        self, nds_client, auth_headers, monkeypatch
+    ):
+        self._fake_index(monkeypatch, {"Alpha": 12})
+        body = nds_client.get("/api/v1/roms?system=NDS&has_ra=false",
+                              headers=auth_headers).json()
+        assert body["total"] == 3
+        assert all(not r["name"].startswith("Alpha") for r in body["roms"])
+
+    def test_has_ra_pages_after_filtering(
+        self, nds_client, auth_headers, monkeypatch
+    ):
+        self._fake_index(monkeypatch, {"Alpha": 5, "Delta": 3})
+        body = nds_client.get(
+            "/api/v1/roms?system=NDS&has_ra=true&limit=1&offset=1",
+            headers=auth_headers,
+        ).json()
+        assert body["total"] == 2
+        assert body["has_more"] is False
+        assert [r["name"] for r in body["roms"]] == ["Delta Loose (USA)"]
+
+    def test_has_ra_stacks_with_search(self, nds_client, auth_headers, monkeypatch):
+        self._fake_index(monkeypatch, {"Alpha": 5, "Delta": 3})
+        body = nds_client.get(
+            "/api/v1/roms?system=NDS&has_ra=true&search=delta",
+            headers=auth_headers,
+        ).json()
+        assert [r["name"] for r in body["roms"]] == ["Delta Loose (USA)"]
+
+    def test_broken_index_yields_an_empty_ra_list_not_an_error(
+        self, nds_client, auth_headers, monkeypatch
+    ):
+        from app.services import ra_index
+
+        def boom(paths):
+            raise RuntimeError("db gone")
+
+        monkeypatch.setattr(ra_index, "lookup", boom)
+        resp = nds_client.get("/api/v1/roms?system=NDS&has_ra=true",
+                              headers=auth_headers)
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 0
+
+    def test_without_the_parameter_nothing_is_filtered(
+        self, nds_client, auth_headers
+    ):
+        body = nds_client.get("/api/v1/roms?system=NDS",
+                              headers=auth_headers).json()
+        assert body["total"] == 4
+        assert body["has_ra"] is None
