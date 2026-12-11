@@ -1,6 +1,5 @@
 from PyQt6.QtWidgets import (
     QDialog,
-    QHeaderView,
     QHBoxLayout,
     QMessageBox,
     QPushButton,
@@ -14,6 +13,7 @@ from config import load_config, resolve_profile_for_sd, save_config
 from dialogs.profile_dialog import ProfileDialog
 from rom_installer import ROM_FORMAT_LABELS
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 # Position in the saved profile list, so sorting the view never reorders config.
 _ORDER_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -72,8 +72,7 @@ class ProfilesTab(QWidget):
         self.table = QTableWidget()
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(["Name", "Device Type", "Game Folder", "Save Folder", "ROM Format"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        flexible_columns(self.table, fill={2: 1, 3: 1})
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)

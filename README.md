@@ -162,6 +162,7 @@ reads and writes.
 - **[wiiubrew](https://wiiubrew.org/wiki/Title_database)** — Wii U title-id database, imported by `tools/enrich_wiiu_dat_titleids.py`.
 - **[3dsdb.com](https://3dsdb.com/)** and **[ds-scene.net](https://www.ds-scene.net/)** — 3DS / DS release lists (`server/data/3dsdb.txt`, `3dstdb.txt`).
 - **[dbox.tools](https://dbox.tools/)** — original Xbox title-id database (`server/data/xbox_titleids.json`).
+- **[PSIO-Library](https://github.com/ncirocco/PSIO-Library)** by **Nicolas Cirocco** (GPL-3.0) — the 80x84 `cover.bmp` PSIO menu covers, fetched by serial from its GitHub Pages site when the desktop client installs a PS1 game to a PSIO card or repairs one (`desktop/psio_cover.py`). Not kept in this repository.
 - **[Serial Station](https://serialstation.com/)** — PlayStation serial lookups (`server/app/services/serialstation.py`).
 - **PCSX2 game database** (`GameIndex.yaml`, [PCSX2](https://github.com/PCSX2/pcsx2) team, GPL-3.0) as shipped by [PS5SX2](https://github.com/Swordpdf/PS5SX2) — fetched by the server from PS5SX2's latest release (`server/app/routes/emulators.py`, cached in `<save_dir>/.emulator_cache/`) and installed by the PS5 client when PS5SX2 lacks it. Not kept in this repository.
 

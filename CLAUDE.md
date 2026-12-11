@@ -398,8 +398,8 @@ room before anything is written, and every touched region is backed up under
 `desktop/.menu_image_backups/`. Installs also mirror GD MENU Card Manager's
 folder layout: `disc.gdi` + `trackNN.*` (never quoted/spaced names) plus the
 `name.txt`/`serial.txt`/`disc.txt`/`region.txt`/`version.txt`/`date.txt`/
-`vga.txt`/`type.txt`/`folder.txt` caches. "Repair Installed Files" in the ROM
-Installer tab applies all of this to games already on a card, and also
+`vga.txt`/`type.txt`/`folder.txt` caches. "Repair Card" in the ROM Manager
+tab applies all of this to games already on a card, and also
 renumbers the game folders so `02`, `03`, … run alphabetically — folder number
 *is* menu order, since the list is emitted in folder order. The renumber is
 two-phase (movers park under `.gs_sort_<n>` first, because a rename needs a
@@ -484,6 +484,19 @@ order the bundle is written in (`ps5/tests/test_bundle.c` cross-checks with
   so no `GameIndex.yaml` and no per-game fixes (Star Ocean 3 crashes at boot).
   The client installs it from the server's `GET /emulators/ps5sx2/game-index`
   (`server/app/routes/emulators.py` proxies PS5SX2's latest release) when missing.
+
+**Desktop ROM Manager** — `desktop/rom_manager.py` (UI: `tabs/rom_manager_tab.py`)
+reads back what the ROM Installer put on a device and edits it in place:
+delete, rename, normalize names, repair. One layout per device family —
+GDEMU/openMenu (numbered folders; rename writes `name.txt`, delete closes the
+numbering gap with `renumber_gdemu_folders` in current order, and every change
+rebuilds the menu list), OPL (`SERIAL.Name.ext`; a PS1 VCD's `APPS/<stem>/`
+launcher follows it), PSIO (folder per game, 60-char ASCII) and generic (loose
+files, CUE/GDI/M3U sets claiming their tracks, per-game folders). It also flags
+what the device's loader will reject (CHD on GDEMU, missing `.cu2`, stale menu
+list, …). Generic "Normalize Names" hands the folder to the ROM Normalizer tab;
+GDEMU's renames to the Dreamcast DAT name by serial. Saves are never deleted.
+MiSTer network (SSH) profiles are refused — it works on local folders only.
 
 **Android / Steam Deck** — emulator save locations live in per-emulator scanners
 (`android/.../emulators/impl/`, `steamdeck/scanner/`), kept deliberately parallel
@@ -579,6 +592,18 @@ with it. `ps3/Makefile` copies `games.conf.LICENSE` into the PKG next to Apollo'
 ## General gotchas
 
 - **BaseHTTPMiddleware cannot raise HTTPException** — return `JSONResponse`.
+- Desktop: a `pyqtSignal(int, ...)` is a 32-bit C int and wraps past 2 GB
+  (2.3 GB arrives as -1994967296). Byte counts use `pyqtSignal("qint64", ...)`
+  (`tests/test_install_progress_signals.py`).
+- PSIO (`?extract=psio`) caches a folder (`_conversion_cache/ps1_psio_<key>/`:
+  chdman BINs, CU2s, `manifest.json`) and streams it as a STORED zip
+  (`services/stored_zip.py`) with a Content-Length; no zip copy is written.
+  Discs convert two at a time; one conversion per key (thread lock). The
+  desktop installs each edition in its own folder: disc tag dropped,
+  `[Restored]`/`[T-En …]` kept (`clean_ps1_title`).
+  Each PSIO install (and ROM Manager "Repair") also writes `cover.bmp` from
+  PSIO-Library, looked up by the serial in disc 1's BIN, then the catalog
+  title id (`desktop/psio_cover.py`); a missing cover never fails an install.
 - FastAPI `on_event` is deprecated; use the `lifespan` async context manager.
 - devkitPro builds need the **MSYS2 login shell**, not Git Bash.
 - PowerShell mangles `$VAR` inside `wsl bash -lc "..."` even single-quoted — use a

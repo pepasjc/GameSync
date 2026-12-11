@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
@@ -25,6 +24,7 @@ from PyQt6.QtGui import QColor
 from config import load_config, resolve_profile_for_sd, SYSTEM_CHOICES
 from systems import CD_ALL_EXTENSIONS, CD_DATA_EXTENSIONS, CD_FOLDER_SYSTEMS
 from table_sorting import SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 
 
 # Regex to extract a disc number from a folder name — used to restore the
@@ -692,15 +692,7 @@ class RomNormalizerTab(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Current Name", "New Name", "Subfolder", "Source", "Save"]
         )
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        hdr.resizeSection(2, 160)
-        hdr.resizeSection(3, 90)
-        hdr.resizeSection(4, 48)
+        flexible_columns(self.table, fill={1: 1, 0: 1}, widths={2: 160, 3: 90, 4: 48})
         self.table.setEditTriggers(QTableWidget.EditTrigger.DoubleClicked)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -772,6 +764,25 @@ class RomNormalizerTab(QWidget):
                 dat_path = Path(dat_path_str)
                 if dat_path.exists():
                     self._load_dat(dat_path)
+
+    def load_folder(self, folder: str, system: str = "", device_type: str = ""):
+        """Point the normalizer at a device folder (from the ROM Manager) and scan.
+
+        Games kept one per folder (PSIO, or a CD system) scan in CD Folder mode.
+        """
+        if device_type == "MEGA EverDrive":
+            mode = "MEGA EverDrive"
+        elif device_type == "PSIO" or system in CD_FOLDER_SYSTEMS:
+            mode = "CD Folder"
+        else:
+            mode = "Standard"
+        self.device_combo.setCurrentText(mode)
+        self.folder_edit.setText(folder)
+        if system:
+            idx = self.system_combo.findText(system)
+            if idx >= 0:
+                self.system_combo.setCurrentIndex(idx)
+        self._scan()
 
     def _on_device_changed(self, device: str):
         if device == "MEGA EverDrive":

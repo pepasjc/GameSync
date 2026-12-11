@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+import time
+
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 
 from config import load_config, save_config
 from table_sorting import SORT_ROLE, SortableItem, make_sortable, sorting_suspended
+from table_columns import flexible_columns
 from rom_installer import (
     ROM_FORMAT_OPTIONS,
     available_systems_for_profiles,
@@ -29,13 +30,7 @@ from rom_installer import (
     group_multidisc_roms,
     install_rom,
     profile_rom_format,
-    repair_installed_files,
-    resolve_profile_rom_folder,
 )
-
-# Device types that support the "Sanitize / Repair Installed Files" action.
-REPAIRABLE_DEVICE_TYPES = {"PSIO", "OPL", "GDEMU", "OPENMENU"}
-
 
 def _fmt_size(num_bytes: int) -> str:
     if num_bytes <= 0:
@@ -64,7 +59,10 @@ class CatalogFetchWorker(QThread):
 
 
 class InstallWorker(QThread):
-    progress = pyqtSignal(int, int)            # bytes downloaded / total for current item
+    # Byte counts go past 2 GB on multi-disc sets: a plain ``int`` signal is a
+    # 32-bit C int and wraps (2.3 GB arrives as -1994967296).
+    progress = pyqtSignal("qint64", "qint64")  # bytes done / total in the current phase
+    phase = pyqtSignal(str)                    # "Converting on server", "Downloading", ...
     item_started = pyqtSignal(int, int, str)   # index (1-based), total, display name
     item_error = pyqtSignal(int, int, str, str)  # index, total, display name, message
     finished = pyqtSignal(int, int, list)      # ok count, fail count, all written paths
@@ -81,29 +79,17 @@ class InstallWorker(QThread):
         for idx, plan in enumerate(self.plans, 1):
             self.item_started.emit(idx, total, plan.display_name)
             try:
-                paths = install_rom(plan, progress_callback=self.progress.emit)
+                paths = install_rom(
+                    plan,
+                    progress_callback=self.progress.emit,
+                    status_callback=self.phase.emit,
+                )
                 all_paths.extend(str(p) for p in paths)
                 ok += 1
             except Exception as exc:
                 fail += 1
                 self.item_error.emit(idx, total, plan.display_name, str(exc) or exc.__class__.__name__)
         self.finished.emit(ok, fail, all_paths)
-
-
-class SanitizeWorker(QThread):
-    finished = pyqtSignal(list)   # list of (old_path, new_path) renames
-    error = pyqtSignal(str)
-
-    def __init__(self, profile: dict, system: str, parent=None):
-        super().__init__(parent)
-        self.profile = profile
-        self.system = system
-
-    def run(self):
-        try:
-            self.finished.emit(repair_installed_files(self.profile, self.system))
-        except Exception as exc:
-            self.error.emit(str(exc) or exc.__class__.__name__)
 
 
 class RomInstallerTab(QWidget):
@@ -114,7 +100,9 @@ class RomInstallerTab(QWidget):
         self._roms: list[dict] = []
         self._fetch_worker: CatalogFetchWorker | None = None
         self._install_worker: InstallWorker | None = None
-        self._sanitize_worker: SanitizeWorker | None = None
+        self._wait_timer = QTimer(self)
+        self._wait_timer.setInterval(1000)
+        self._wait_timer.timeout.connect(self._tick_wait)
         self._init_ui()
         self.refresh_profiles()
 
@@ -153,15 +141,6 @@ class RomInstallerTab(QWidget):
         self.install_btn = QPushButton("Install Selected")
         self.install_btn.clicked.connect(self.install_selected)
         search_row.addWidget(self.install_btn)
-        self.sanitize_btn = QPushButton("Sanitize Installed Files")
-        self.sanitize_btn.setToolTip(
-            "PSIO: rename installed files/folders that break PSIO's limits\n"
-            "(filenames > 60 chars or non-ASCII), keeping .bin/.cu2 aligned.\n"
-            "OPL: backfill POPStarter APPS/ app folders (launcher + title.cfg)\n"
-            "for installed VCDs so PS1 games show on OPL's Apps page."
-        )
-        self.sanitize_btn.clicked.connect(self.sanitize_installed)
-        search_row.addWidget(self.sanitize_btn)
         layout.addLayout(search_row)
 
         self.status_label = QLabel("")
@@ -176,16 +155,9 @@ class RomInstallerTab(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["System", "Name", "Filename", "Size", "Install Format", "ROM ID"]
         )
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setColumnWidth(0, 80)
-        self.table.setColumnWidth(3, 90)
-        self.table.setColumnWidth(4, 120)
+        # Name gets the spare width; Filename shares a little of it; the
+        # rest (ROM ID especially) fit their contents up to a cap.
+        flexible_columns(self.table, fill={1: 3, 2: 2}, widths={0: 70, 3: 90, 4: 110})
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -235,9 +207,6 @@ class RomInstallerTab(QWidget):
                 self.system_combo.setCurrentIndex(idx)
         self.system_combo.blockSignals(False)
         self._on_system_changed()
-        # The repair action is device-specific (PSIO filename limits, OPL
-        # POPStarter backfill), so gate the button to supported devices.
-        self.sanitize_btn.setEnabled(self._repair_supported(profile))
 
     def _on_system_changed(self):
         profile = self._current_profile()
@@ -381,6 +350,7 @@ class RomInstallerTab(QWidget):
         self.progress_bar.show()
         self._install_worker = InstallWorker(plans, self)
         self._install_worker.progress.connect(self._on_install_progress)
+        self._install_worker.phase.connect(self._on_install_phase)
         self._install_worker.item_started.connect(self._on_install_item_started)
         self._install_worker.item_error.connect(self._on_install_item_error)
         self._install_worker.finished.connect(self._on_install_finished)
@@ -388,31 +358,60 @@ class RomInstallerTab(QWidget):
 
     def _on_install_item_started(self, idx: int, total: int, name: str):
         self._install_prefix = f"[{idx}/{total}] " if total > 1 else ""
+        self._install_name = name
+        self._install_phase = "Downloading"
         # Reset to busy/indeterminate for each item — the server converts
         # CHD/RVZ -> ISO before any byte flows, so the animated bar shows work.
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setValue(0)
         self.status_label.setText(f"{self._install_prefix}Preparing {name}...")
 
-    def _on_install_progress(self, downloaded: int, total: int):
+    def _on_install_phase(self, phase: str):
+        self._install_phase = phase
+        self._phase_started = time.monotonic()
         prefix = getattr(self, "_install_prefix", "")
-        # First byte arrived -> conversion done, real download underway.
+        name = getattr(self, "_install_name", "")
+        # Each phase restarts the bar: busy until its first byte count.
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setValue(0)
+        if phase == "Converting on server":
+            # The server sends nothing until the conversion is done (about a
+            # minute per PS1 disc on a Pi), so tick a clock to show it's alive.
+            self._wait_timer.start()
+            self._tick_wait()
+        else:
+            self._wait_timer.stop()
+            self.status_label.setText(f"{prefix}{phase}: {name}...")
+
+    def _tick_wait(self):
+        prefix = getattr(self, "_install_prefix", "")
+        name = getattr(self, "_install_name", "")
+        elapsed = int(time.monotonic() - getattr(self, "_phase_started", time.monotonic()))
+        self.status_label.setText(
+            f"{prefix}Converting on server: {name}... {elapsed // 60}:{elapsed % 60:02d}"
+        )
+
+    def _on_install_progress(self, done: int, total: int):
+        prefix = getattr(self, "_install_prefix", "")
+        phase = getattr(self, "_install_phase", "Downloading")
+        self._wait_timer.stop()
         if total > 0:
-            pct = int(downloaded * 100 / total)
+            pct = int(done * 100 / total)
             if self.progress_bar.maximum() == 0:
                 self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(pct)
             self.status_label.setText(
-                f"{prefix}Downloading... {_fmt_size(downloaded)} / {_fmt_size(total)} ({pct}%)"
+                f"{prefix}{phase}... {_fmt_size(done)} / {_fmt_size(total)} ({pct}%)"
             )
         else:
             # Unknown total (no Content-Length) -> stay busy, show bytes.
-            self.status_label.setText(f"{prefix}Downloading... {_fmt_size(downloaded)}")
+            self.status_label.setText(f"{prefix}{phase}... {_fmt_size(done)}")
 
     def _on_install_item_error(self, idx: int, total: int, name: str, message: str):
         self._install_errors.append(f"{name}: {message}")
 
     def _on_install_finished(self, ok: int, fail: int, paths: list[str]):
+        self._wait_timer.stop()
         self.install_btn.setEnabled(True)
         self.fetch_btn.setEnabled(True)
         self.progress_bar.hide()
@@ -428,132 +427,3 @@ class RomInstallerTab(QWidget):
                 "ROM Installer",
                 f"Installed {ok} ROM(s):\n" + "\n".join(paths[:20]),
             )
-
-    def _repair_supported(self, profile: dict | None) -> bool:
-        if not profile:
-            return False
-        return (
-            str(profile.get("device_type", "")).strip().upper()
-            in REPAIRABLE_DEVICE_TYPES
-        )
-
-    def sanitize_installed(self):
-        profile = self._current_profile()
-        system = self.system_combo.currentText()
-        if not profile or not system:
-            QMessageBox.warning(self, "ROM Installer", "Choose a profile and system first.")
-            return
-        device_type = str(profile.get("device_type", "")).strip().upper()
-        if device_type not in REPAIRABLE_DEVICE_TYPES:
-            QMessageBox.information(
-                self,
-                "ROM Installer",
-                "Repair is available for PSIO (filename limits), OPL\n"
-                "(POPStarter APPS/ app-folder backfill) and GDEMU / openMenu\n"
-                "(folder layout + menu game list) profiles.",
-            )
-            return
-        try:
-            root = resolve_profile_rom_folder(profile, system)
-        except Exception:
-            root = None
-        if not root or not Path(root).is_dir():
-            QMessageBox.warning(
-                self, "ROM Installer", "Profile ROM folder not found:\n" + str(root or "")
-            )
-            return
-
-        if device_type == "OPL":
-            prompt = (
-                "Scan this profile's POPS/ folder and, for every installed PS1\n"
-                ".VCD, create its APPS/ app folder (renamed POPSTARTER.ELF +\n"
-                "title.cfg) so the game appears on OPL's Apps page?\n\n"
-                "Requires POPSTARTER.ELF in POPS/.  Safe to run repeatedly.\n\n"
-                f"Folder:\n{root}"
-            )
-        elif device_type in {"GDEMU", "OPENMENU"}:
-            prompt = (
-                "Bring every game folder on this card up to the standard GDEMU\n"
-                "layout (disc.gdi + trackNN.* filenames, name.txt and the other\n"
-                "metadata caches), renumber the game folders so 02, 03, ... run\n"
-                "in alphabetical order, then rebuild the menu's game list?\n\n"
-                "Folder 01 keeps its place — only game folders are renumbered.\n"
-                "The list is also patched into the menu image in folder 01 — that\n"
-                "is the copy the console reads, and without it a newly installed\n"
-                "game never appears in the menu.  The original bytes are backed\n"
-                "up first, and folder 01 is otherwise left alone.\n\n"
-                f"Folder:\n{root}"
-            )
-        else:
-            prompt = (
-                "Scan this profile's ROM folder and rename any files or folders\n"
-                "that break PSIO's limits (filenames > 60 chars or non-ASCII)?\n\n"
-                "Each game's .bin/.cu2 pair is kept on a matching stem and\n"
-                "MULTIDISC.LST is rewritten to match.\n\n"
-                f"Folder:\n{root}"
-            )
-        reply = QMessageBox.question(
-            self,
-            "Sanitize Installed Files",
-            prompt,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self.sanitize_btn.setEnabled(False)
-        self.status_label.setText("Sanitizing installed files...")
-        self._sanitize_worker = SanitizeWorker(profile, system, self)
-        self._sanitize_worker.finished.connect(self._on_sanitize_finished)
-        self._sanitize_worker.error.connect(self._on_sanitize_error)
-        self._sanitize_worker.start()
-
-    def _on_sanitize_finished(self, renames: list):
-        profile = self._current_profile()
-        self.sanitize_btn.setEnabled(self._repair_supported(profile))
-        is_opl = (
-            str((profile or {}).get("device_type", "")).strip().upper() == "OPL"
-        )
-        count = len(renames)
-        if count:
-            if is_opl:
-                self.status_label.setText(f"Repaired {count} item(s).")
-                preview = "\n".join(
-                    f"{Path(vcd).name} -> {Path(elf).name}" for vcd, elf in renames[:25]
-                )
-                more = f"\n... and {count - 25} more" if count > 25 else ""
-                QMessageBox.information(
-                    self,
-                    "ROM Installer",
-                    f"Updated {count} item(s) (added APPS/ app folders, "
-                    f"removed stale ones):\n\n{preview}{more}",
-                )
-            else:
-                self.status_label.setText(f"Sanitized {count} item(s).")
-                preview = "\n".join(
-                    f"{Path(old).name} -> {Path(new).name}" for old, new in renames[:25]
-                )
-                more = f"\n... and {count - 25} more" if count > 25 else ""
-                QMessageBox.information(
-                    self,
-                    "ROM Installer",
-                    f"Renamed {count} item(s):\n\n{preview}{more}",
-                )
-        else:
-            if is_opl:
-                self.status_label.setText("All PS1 games already registered.")
-                QMessageBox.information(
-                    self,
-                    "ROM Installer",
-                    "Every VCD already has its POPStarter APPS/ app folder.",
-                )
-            else:
-                self.status_label.setText("No problematic files found.")
-                QMessageBox.information(
-                    self, "ROM Installer", "No files needed renaming. Everything is PSIO-safe."
-                )
-
-    def _on_sanitize_error(self, message: str):
-        self.sanitize_btn.setEnabled(self._repair_supported(self._current_profile()))
-        self.status_label.setText("Sanitize failed.")
-        QMessageBox.critical(self, "ROM Installer", message)
