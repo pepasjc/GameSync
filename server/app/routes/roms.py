@@ -47,6 +47,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -259,7 +260,7 @@ def _save_dir_to_cache(temp_dir: Path, source_path: Path, fmt: str) -> Path:
 # never holds more than this much in RAM at a time, so 4GB ROMs over slow
 # WAN links cost ~1MB of process memory regardless of file size.
 _STREAM_CHUNK = 1 << 20
-from app.services import ctr_rom, game_names, ra_index, rom_scanner
+from app.services import ctr_rom, game_names, ra_index, rom_scanner, stored_zip
 from shared import wiiu_meta
 
 router = APIRouter()
@@ -629,12 +630,15 @@ def _ps1_compute_disc_groups(entries) -> dict[str, tuple[int, int, str]]:
     ]
 
     # Only files carrying an explicit (Disc N) tag can form a multi-disc set,
-    # and the set must span at least two distinct disc numbers.  This keeps
+    # and the set must span at least two distinct disc numbers.  Keying by
+    # (title_id, variant_key) keeps same-serial editions (e.g. vanilla vs
+    # [Restored] or [T-En ...]) in separate multi-disc sets, and keeps
     # same-serial single-disc revisions (Alundra + Alundra (Rev 1)) separate.
-    tagged: dict[str, list] = {}
+    tagged: dict[tuple[str, str], list] = {}
     for e in ps1:
         if _ps1_has_disc_tag(e.filename):
-            tagged.setdefault(e.title_id, []).append(e)
+            key = (e.title_id, _ps1_disc_variant_key(e.filename))
+            tagged.setdefault(key, []).append(e)
 
     multi: dict[str, tuple[int, int, str]] = {}
     for group in tagged.values():
@@ -2155,12 +2159,18 @@ def _ps1_clean_title(name: str) -> str:
 # ``Foo (Disc 2) [ENG].chd`` → 2.  Falls back to 1 for files without a
 # disc tag (single-disc games or non-standard naming).
 _PS1_DISC_NUM_RE = re.compile(
-    r'\(\s*[Dd]is[ck]\s+(\d+)\s*(?:of\s+\d+)?\s*\)',
+    r'\s*[\(\[]\s*Dis[ck]\s*(\d+)\s*(?:of\s+\d+)?\s*[\)\]]',
+    re.IGNORECASE,
 )
+
+_PS1_ROM_EXTS = frozenset({
+    '.chd', '.cue', '.bin', '.iso', '.img', '.mdf', '.ccd', '.sub',
+    '.zip', '.7z', '.rar', '.pbp', '.vcd', '.cu2',
+})
 
 
 def _ps1_disc_number(filename: str) -> int:
-    m = _PS1_DISC_NUM_RE.search(filename)
+    m = _PS1_DISC_NUM_RE.search(filename or '')
     return int(m.group(1)) if m else 1
 
 
@@ -2172,6 +2182,25 @@ def _ps1_has_disc_tag(filename: str) -> bool:
     only files that actually name a disc number do.
     """
     return bool(_PS1_DISC_NUM_RE.search(filename or ''))
+
+
+def _ps1_disc_variant_key(filename: str) -> str:
+    """Release-variant key for grouping sibling discs of one PS1 edition.
+
+    Drops the recognised ROM extension and ``(Disc N)`` tag while keeping
+    region, revision, hack and translation tags (e.g. ``[Restored]``,
+    ``(Rev 1)``, ``[T-En ...]``) so two multi-disc editions that share a PS1
+    serial stay separate sets instead of merging into one oversized group.
+    """
+    text = str(filename or '').strip()
+    suffix = Path(text).suffix
+    if suffix.lower() in _PS1_ROM_EXTS:
+        stem, ext = text[: -len(suffix)], suffix.lower()
+    else:
+        stem, ext = text, ''
+    cleaned = _PS1_DISC_NUM_RE.sub('', stem)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return f'{cleaned.casefold()}|{ext}'
 
 
 def _ps1_normalize_gamecode(value: str | None) -> str:
@@ -2238,11 +2267,13 @@ def _ps1_disc_siblings(entry) -> list:
     catalog = rom_scanner.get()
     if catalog is None:
         return [entry]
+    variant_key = _ps1_disc_variant_key(entry.filename)
     siblings = [
         e for e in catalog.list_all()
         if (e.system or '').upper() in _PS1_EBOOT_SYSTEMS
         and e.title_id == title_id
         and _ps1_has_disc_tag(e.filename)
+        and _ps1_disc_variant_key(e.filename) == variant_key
     ]
     if len(siblings) <= 1 or len({_ps1_disc_number(e.filename) for e in siblings}) < 2:
         return [entry]
@@ -2992,12 +3023,65 @@ def _ps1_psio_base_name(name: str) -> str:
     return cleaned or 'game'
 
 
+# chdman extractcd is CPU-bound (~12 MB/s on a Pi 4, about a minute per PS1
+# disc), so the discs of one set convert side by side.  Two at a time: more
+# would crowd the Pi that also serves everything else.
+_PSIO_PARALLEL_DISCS = 2
+
+# One conversion per output: a second request for the same game waits for the
+# first instead of running chdman again.  Thread locks, taken in the executor,
+# so they don't depend on which event loop the request runs on.
+_psio_locks: dict[str, threading.Lock] = {}
+_psio_locks_guard = threading.Lock()
+
+_PSIO_MANIFEST = 'manifest.json'
+
+
+def _psio_manifest_members(out_dir: Path) -> tuple[str, list] | None:
+    """(zip name, members) of a finished PSIO output folder, or ``None``.
+
+    The manifest is written last, so a folder without one (crash, power cut)
+    is never served.  Members named by absolute path (BINs streamed from a
+    CUE/BIN source) must still be the size recorded.
+    """
+    try:
+        manifest = json.loads((out_dir / _PSIO_MANIFEST).read_text(encoding='utf-8'))
+        members = []
+        for m in manifest['members']:
+            path = Path(m['path'])
+            if not path.is_absolute():
+                path = out_dir / path
+            if path.stat().st_size != int(m['size']):
+                return None
+            members.append(stored_zip.Member(m['name'], int(m['size']), int(m['crc']), path=path))
+        return str(manifest['zip_name']), members
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _psio_stream_response(zip_name: str, members: list, cleanup_dir: str | None = None) -> Response:
+    return StreamingResponse(
+        stored_zip.stream(members),
+        media_type='application/zip',
+        headers={
+            'Content-Length': str(stored_zip.total_size(members)),
+            'Content-Disposition': f'attachment; filename="{zip_name}"',
+        },
+        background=BackgroundTask(_cleanup_dir, cleanup_dir) if cleanup_dir else None,
+    )
+
+
 async def _extract_ps1_psio(system: str, entry) -> Response:
     """Convert PS1 source discs into PSIO-ready BIN/CU2 ZIP output.
 
     Loose multi-disc catalog rows are grouped by shared PS1 serial/title_id,
     matching the EBOOT path.  PS1 bundle rows are supported too: each bundle
     directory must contain exactly one CUE for the disc.
+
+    The output is cached as a folder (CHD discs extracted to BIN, the CU2
+    sheets, MULTIDISC.LST) plus a manifest, and sent as a STORED ZIP built on
+    the fly (``stored_zip``), so no ZIP copy of the BINs is ever written.  A
+    CUE/BIN source's BIN is streamed from the ROM folder as it is.
     """
     if system not in _PS1_EBOOT_SYSTEMS:
         return Response(status_code=400, content=f"PSIO extraction is only for PS1 (got {system})")
@@ -3016,71 +3100,108 @@ async def _extract_ps1_psio(system: str, entry) -> Response:
         return Response(status_code=503, content="chdman not installed. Run: sudo apt install mame-tools")
 
     cache_key = _psio_cache_key(sources)
+    with _psio_locks_guard:
+        lock = _psio_locks.setdefault(cache_key, threading.Lock())
+    await asyncio.get_event_loop().run_in_executor(None, lock.acquire)
+    try:
+        return await _extract_ps1_psio_locked(entry, source_pairs, cache_key)
+    finally:
+        lock.release()
+
+
+async def _extract_ps1_psio_locked(entry, source_pairs, cache_key: str) -> Response:
+    cache = _conversion_cache_dir()
+    cached_dir = cache / f"ps1_psio_{cache_key}" if cache is not None else None
+    if cached_dir is not None:
+        found = _psio_manifest_members(cached_dir)
+        if found is not None:
+            return _psio_stream_response(*found)
+    # ZIPs cached by earlier server versions are still good.
     cached = _lookup_cached_by_key('ps1_psio', cache_key, '.zip')
     if cached is not None:
         return _stream_file_response(cached, 'application/zip')
 
     tmpdir = tempfile.mkdtemp(prefix='psio_extract_', dir=_conversion_tmp_dir())
-    tmp = Path(tmpdir)
-    zip_path = tmp / f"{_safe_archive_stem(entry.name or entry.filename or 'psio')}.zip"
+    out = Path(tmpdir)
+    zip_name = f"{_safe_archive_stem(entry.name or entry.filename or 'psio')}.zip"
 
     multi = len(source_pairs) > 1
     base_name = _ps1_psio_base_name(entry.name or entry.filename or 'psio')
 
-    def _run() -> Path:
-        extract_root = tmp / 'extract'
-        extract_root.mkdir()
-        bin_names: list[str] = []
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
-            for index, (sibling, source) in enumerate(source_pairs, start=1):
-                if source.is_dir():
-                    cue_path = _psio_find_cue(source)
-                elif source.suffix.lower() == '.chd':
-                    disc_dir = extract_root / f"disc_{index:02d}"
-                    disc_dir.mkdir()
-                    cue_path = disc_dir / f"{source.stem}.cue"
-                    result = subprocess.run(
-                        ['chdman', 'extractcd', '-i', str(source), '-o', str(cue_path)],
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                    )
-                    if result.returncode != 0:
-                        raise RuntimeError(
-                            result.stderr.strip() or result.stdout.strip() or 'chdman failed'
-                        )
-                elif source.suffix.lower() == '.cue':
-                    cue_path = source
-                else:
-                    raise ValueError(
-                        "PSIO extraction requires CHD or monolithic CUE/BIN sources "
-                        f"(got {source.name})"
-                    )
+    def _disc_cue(index: int, source: Path) -> Path:
+        if source.is_dir():
+            return _psio_find_cue(source)
+        if source.suffix.lower() == '.cue':
+            return source
+        if source.suffix.lower() != '.chd':
+            raise ValueError(
+                "PSIO extraction requires CHD or monolithic CUE/BIN sources "
+                f"(got {source.name})"
+            )
+        cue_path = out / f"disc_{index:02d}.cue"
+        result = subprocess.run(
+            ['chdman', 'extractcd', '-i', str(source), '-o', str(cue_path)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'chdman failed')
+        return cue_path
 
-                cu2_text, referenced_files = _cue_to_cu2_text(cue_path)
-                # PSIO wants every disc flat in one game folder with matching
-                # BIN/CU2 stems plus a MULTIDISC.LST — no per-disc subfolders.
-                if multi:
-                    disc_no = _ps1_disc_number(sibling.filename)
-                    disc_suffix = f' (Disc {disc_no})'
-                else:
-                    disc_suffix = ''
-                # PSIO rejects filenames > 60 chars; leave room for the disc
-                # suffix and the .bin/.cu2 extension (4 chars).
-                limit = max(1, PSIO_MAX_FILENAME - len(disc_suffix) - 4)
-                trimmed = base_name if len(base_name) <= limit else base_name[:limit].rstrip(' ._')
-                out_base = f"{trimmed}{disc_suffix}"
-                zf.writestr(f"{out_base}.cu2", cu2_text)
-                # _parse_cue_for_psio enforces a single monolithic BIN.
-                for ref in referenced_files:
-                    zf.write(ref, f"{out_base}.bin")
-                bin_names.append(f"{out_base}.bin")
-            if multi:
-                zf.writestr('MULTIDISC.LST', '\r\n'.join(bin_names) + '\r\n')
-        return zip_path
+    def _run() -> tuple[list, list[dict]]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=_PSIO_PARALLEL_DISCS) as pool:
+            cues = list(pool.map(
+                lambda item: _disc_cue(item[0], item[1][1]),
+                enumerate(source_pairs, start=1),
+            ))
+
+        members: list = []
+        manifest: list[dict] = []
+        bin_names: list[str] = []
+
+        def _add_text(name: str, text: str) -> None:
+            path = out / name
+            path.write_bytes(text.encode('ascii'))
+            m = stored_zip.file_member(name, path)
+            members.append(m)
+            manifest.append({'name': name, 'path': name, 'size': m.size, 'crc': m.crc})
+
+        for (sibling, _source), cue_path in zip(source_pairs, cues):
+            cu2_text, referenced_files = _cue_to_cu2_text(cue_path)
+            # PSIO wants every disc flat in one game folder with matching
+            # BIN/CU2 stems plus a MULTIDISC.LST — no per-disc subfolders.
+            disc_suffix = f' (Disc {_ps1_disc_number(sibling.filename)})' if multi else ''
+            # PSIO rejects filenames > 60 chars; leave room for the disc
+            # suffix and the .bin/.cu2 extension (4 chars).
+            limit = max(1, PSIO_MAX_FILENAME - len(disc_suffix) - 4)
+            trimmed = base_name if len(base_name) <= limit else base_name[:limit].rstrip(' ._')
+            out_base = f"{trimmed}{disc_suffix}"
+            _add_text(f"{out_base}.cu2", cu2_text)
+            # _parse_cue_for_psio enforces a single monolithic BIN.
+            bin_path = referenced_files[0]
+            m = stored_zip.file_member(f"{out_base}.bin", bin_path)
+            members.append(m)
+            # A BIN chdman wrote lives in the output folder; a CUE/BIN
+            # source's BIN stays in the ROM folder and is named absolutely.
+            inside = bin_path.parent == out
+            manifest.append({
+                'name': m.name,
+                'path': bin_path.name if inside else str(bin_path.resolve()),
+                'size': m.size,
+                'crc': m.crc,
+            })
+            bin_names.append(m.name)
+        if multi:
+            _add_text('MULTIDISC.LST', '\r\n'.join(bin_names) + '\r\n')
+        for cue in out.glob('disc_*.cue'):
+            cue.unlink()
+        return members, manifest
 
     try:
-        out_path = await asyncio.get_event_loop().run_in_executor(None, _run)
+        members, manifest = await asyncio.get_event_loop().run_in_executor(None, _run)
     except ValueError as exc:
         _cleanup_dir(tmpdir)
         return Response(status_code=400, content=str(exc))
@@ -3091,8 +3212,37 @@ async def _extract_ps1_psio(system: str, entry) -> Response:
         _cleanup_dir(tmpdir)
         return Response(status_code=504, content="Conversion timed out (>10 min)")
 
-    cached_path = _save_to_cache_by_key(out_path, 'ps1_psio', cache_key, '.zip')
-    return _stream_file_response(cached_path, 'application/zip', cleanup_dir=tmpdir)
+    if not stored_zip.fits(members):
+        # Past 4 GiB: build a ZIP64 file the old way.
+        def _zip64() -> Path:
+            zip_path = out / zip_name
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for m in members:
+                    zf.write(m.path, m.name)
+            return zip_path
+
+        zip_path = await asyncio.get_event_loop().run_in_executor(None, _zip64)
+        cached_path = _save_to_cache_by_key(zip_path, 'ps1_psio', cache_key, '.zip')
+        return _stream_file_response(cached_path, 'application/zip', cleanup_dir=tmpdir)
+
+    (out / _PSIO_MANIFEST).write_text(
+        json.dumps({'zip_name': zip_name, 'members': manifest}), encoding='utf-8'
+    )
+    if cached_dir is not None:
+        try:
+            if cached_dir.exists():
+                shutil.rmtree(cached_dir, ignore_errors=True)
+            shutil.move(str(out), str(cached_dir))
+            found = _psio_manifest_members(cached_dir)
+            if found is not None:
+                return _psio_stream_response(*found)
+        except OSError:
+            pass
+    found = _psio_manifest_members(out)
+    if found is None:
+        _cleanup_dir(tmpdir)
+        return Response(status_code=500, content="Conversion failed: output vanished")
+    return _psio_stream_response(*found, cleanup_dir=tmpdir)
 
 
 # ── PSP CHD → ISO / CSO ──────────────────────────────────────────────────────

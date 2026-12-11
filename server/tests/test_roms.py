@@ -1614,6 +1614,46 @@ class TestRomCatalog:
         assert meta["SCUS94163"] == (1, 2, "SCUS94163")
         assert meta["SCUS94163__d2"] == (2, 2, "SCUS94163")
 
+    def test_ps1_disc_groups_split_same_serial_editions(self, monkeypatch):
+        """Two multi-disc editions sharing one PS1 serial (e.g. vanilla vs
+        [Restored]) must form two separate 2-disc sets, not one 4-disc set."""
+        from app.routes import roms as roms_mod
+        from app.routes.roms import _ps1_compute_disc_groups, _ps1_disc_siblings
+
+        class _E:
+            def __init__(self, rom_id, title_id, filename):
+                self.rom_id = rom_id
+                self.title_id = title_id
+                self.filename = filename
+                self.system = "PS1"
+
+        entries = [
+            _E("SCUS94457", "SCUS94457", "Grandia (USA) (Disc 1).chd"),
+            _E("SCUS94457__d2", "SCUS94457", "Grandia (USA) (Disc 2).chd"),
+            _E("SCUS94457__r1", "SCUS94457", "Grandia (USA) (Disc 1) [Restored].chd"),
+            _E("SCUS94457__r2", "SCUS94457", "Grandia (USA) (Disc 2) [Restored].chd"),
+        ]
+
+        meta = _ps1_compute_disc_groups(entries)
+        assert meta["SCUS94457"] == (1, 2, "SCUS94457")
+        assert meta["SCUS94457__d2"] == (2, 2, "SCUS94457")
+        assert meta["SCUS94457__r1"] == (1, 2, "SCUS94457__r1")
+        assert meta["SCUS94457__r2"] == (2, 2, "SCUS94457__r1")
+
+        class _Catalog:
+            def list_all(self):
+                return entries
+
+        monkeypatch.setattr(roms_mod.rom_scanner, "get", lambda: _Catalog())
+        assert [e.rom_id for e in _ps1_disc_siblings(entries[0])] == [
+            "SCUS94457",
+            "SCUS94457__d2",
+        ]
+        assert [e.rom_id for e in _ps1_disc_siblings(entries[2])] == [
+            "SCUS94457__r1",
+            "SCUS94457__r2",
+        ]
+
     def test_ps1_psio_multidisc_flat_layout(
         self, tmp_path, client, auth_headers, monkeypatch
     ):
