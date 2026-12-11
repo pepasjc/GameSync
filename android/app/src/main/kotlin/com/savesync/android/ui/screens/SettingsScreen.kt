@@ -1,5 +1,6 @@
 package com.savesync.android.ui.screens
 
+import android.os.Environment
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -48,6 +49,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -60,9 +62,23 @@ import com.savesync.android.api.ApiClient
 import com.savesync.android.emulators.EmudeckPaths
 import com.savesync.android.sync.SaturnSyncFormat
 import com.savesync.android.sync.SegaCdSyncFormat
+import com.savesync.android.emulators.DcEmulatorChoice
 import com.savesync.android.emulators.Ps2EmulatorChoice
+import com.savesync.android.emulators.XboxEmulatorChoice
+import com.savesync.android.emulators.impl.HakuXEmulator
+import com.savesync.android.emulators.impl.X1BoxEmulator
 import com.savesync.android.ui.MainViewModel
+import com.savesync.android.ui.SyncState
 import com.savesync.android.ui.components.FolderPickerDialog
+import com.savesync.android.ui.components.GsButton
+import com.savesync.android.ui.components.GsFooterHints
+import com.savesync.android.ui.components.GsHint
+import com.savesync.android.ui.components.GsTopBar
+import com.savesync.android.ui.components.LocalShowButtonHints
+import com.savesync.android.ui.components.gsFocusRing
+import com.savesync.android.ui.theme.GsColors
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import kotlinx.coroutines.launch
 
 private val intervalOptions = listOf(5, 15, 30, 60)
@@ -71,7 +87,7 @@ private val intervalOptions = listOf(5, 15, 30, 60)
 @Composable
 fun SettingsScreen(
     viewModel: MainViewModel,
-    onNavigateBack: () -> Unit,
+    onNavigateToTab: (Int) -> Unit = {},
     onNavigateToEmulators: () -> Unit = {}
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -89,6 +105,8 @@ fun SettingsScreen(
     var saturnSyncFormat by remember { mutableStateOf(SaturnSyncFormat.MEDNAFEN) }
     var segaCdSyncFormat by remember { mutableStateOf(SegaCdSyncFormat.GENESIS_PLUS_GX) }
     var ps2Emulator by remember { mutableStateOf(Ps2EmulatorChoice.AETHERSX2) }
+    var dcEmulator by remember { mutableStateOf(DcEmulatorChoice.RETROARCH) }
+    var xboxEmulator by remember { mutableStateOf(XboxEmulatorChoice.AUTO) }
     var showFolderPicker by remember { mutableStateOf(false) }
     var showEmudeckFolderPicker by remember { mutableStateOf(false) }
     var settingsLoaded by remember { mutableStateOf(false) }
@@ -110,6 +128,8 @@ fun SettingsScreen(
             saturnSyncFormat = settings.saturnSyncFormat
             segaCdSyncFormat = settings.segaCdSyncFormat
             ps2Emulator = settings.ps2Emulator
+            dcEmulator = settings.dcEmulator
+            xboxEmulator = settings.xboxEmulator
             settingsLoaded = true
             // Auto-detect system folders once settings are loaded
             if (settings.romScanDir.isNotBlank() || settings.emudeckDir.isNotBlank()) {
@@ -122,26 +142,36 @@ fun SettingsScreen(
     var intervalDropdownExpanded by remember { mutableStateOf(false) }
     var savedConfirmation by remember { mutableStateOf(false) }
     val effectiveRomScanDir = EmudeckPaths.romsDir(emudeckDir)?.absolutePath ?: romScanDir
+    val syncState by viewModel.syncState.collectAsState()
+    val catalogLoading by viewModel.romCatalogLoading.collectAsState()
+    val catalogRefreshStatus by viewModel.catalogRefreshStatus.collectAsState()
+
+    // With a controller attached, land on the first entry so the D-pad has
+    // somewhere to start (Settings is plain Material controls: D-pad moves
+    // focus, A activates — see MainActivity.dispatchKeyEvent).
+    val firstEntryFocus = remember { FocusRequester() }
+    val gamepadHints = LocalShowButtonHints.current
+    LaunchedEffect(gamepadHints) {
+        if (gamepadHints) runCatching { firstEntryFocus.requestFocus() }
+    }
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Settings") },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
-                    navigationIconContentColor = MaterialTheme.colorScheme.onPrimary
+            GsTopBar(
+                activeTabIndex = 4,
+                onTabClick = onNavigateToTab,
+            )
+        },
+        bottomBar = {
+            GsFooterHints(
+                listOf(
+                    GsHint(GsButton.DPAD, "Move"),
+                    GsHint(GsButton.A, "Select"),
+                    GsHint(GsButton.L1, "Tabs"),
+                    GsHint(GsButton.START, "Exit"),
                 )
             )
-        }
+        },
     ) { paddingValues ->
         Column(
             modifier = Modifier
@@ -151,6 +181,43 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+
+            // --- Library: the console clients' "Rescan titles" / "Refresh
+            // catalog" entries ---
+            Text("Library", style = MaterialTheme.typography.titleMedium, color = GsColors.Accent)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = { viewModel.scanSaves() },
+                    enabled = syncState !is SyncState.Syncing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(firstEntryFocus)
+                        .gsFocusRing()
+                ) {
+                    Text("Rescan saves")
+                }
+                Button(
+                    onClick = { viewModel.refreshCatalog() },
+                    enabled = !catalogLoading,
+                    modifier = Modifier
+                        .weight(1f)
+                        .gsFocusRing()
+                ) {
+                    Text(if (catalogLoading) "Refreshing…" else "Refresh catalog")
+                }
+            }
+            Text(
+                text = catalogRefreshStatus
+                    ?: ("Refresh catalog asks the server to rescan its ROM folder, " +
+                        "throws the cached catalog away and downloads it again."),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (catalogRefreshStatus != null) GsColors.Text else GsColors.Dim
+            )
+
+            HorizontalDivider()
 
             // --- Server settings ---
             Text("Server", style = MaterialTheme.typography.titleMedium)
@@ -204,7 +271,7 @@ fun SettingsScreen(
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).gsFocusRing()
                 ) {
                     Text("Test Connection")
                 }
@@ -222,11 +289,13 @@ fun SettingsScreen(
                             beetleSaturnPerCoreFolder = settings.beetleSaturnPerCoreFolder,
                             cdGamesPerContentFolder = settings.cdGamesPerContentFolder,
                             segaCdSyncFormat = segaCdSyncFormat,
-                            ps2Emulator = ps2Emulator
+                            ps2Emulator = ps2Emulator,
+                            dcEmulator = dcEmulator,
+                            xboxEmulator = xboxEmulator
                         )
                         savedConfirmation = true
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).gsFocusRing(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -240,7 +309,7 @@ fun SettingsScreen(
                 Text(
                     text = "✓ Settings saved",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF4CAF50)
+                    color = GsColors.Ok
                 )
                 LaunchedEffect(Unit) {
                     kotlinx.coroutines.delay(3000)
@@ -252,7 +321,7 @@ fun SettingsScreen(
                 Text(
                     text = status,
                     color = when (connectionOk) {
-                        true -> Color(0xFF4CAF50)
+                        true -> GsColors.Ok
                         false -> MaterialTheme.colorScheme.error
                         null -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
@@ -293,7 +362,7 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Button(onClick = { showEmudeckFolderPicker = true }) {
+                Button(onClick = { showEmudeckFolderPicker = true }, modifier = Modifier.gsFocusRing()) {
                     Icon(
                         Icons.Default.FolderOpen,
                         contentDescription = null,
@@ -307,7 +376,7 @@ fun SettingsScreen(
             if (emudeckDir.isNotBlank()) {
                 OutlinedButton(
                     onClick = { emudeckDir = "" },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().gsFocusRing()
                 ) {
                     Text("Clear Emudeck Folder")
                 }
@@ -324,7 +393,11 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text("Enable auto sync")
-                Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+                Switch(
+                    checked = autoSync,
+                    onCheckedChange = { autoSync = it },
+                    modifier = Modifier.gsFocusRing(),
+                )
             }
 
             if (autoSync) {
@@ -363,13 +436,6 @@ fun SettingsScreen(
 
             // --- Scan ---
             Text("Saves", style = MaterialTheme.typography.titleMedium)
-
-            Button(
-                onClick = { viewModel.scanSaves() },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Scan for Save Files")
-            }
 
             var saturnFormatExpanded by remember { mutableStateOf(false) }
             ExposedDropdownMenuBox(
@@ -484,6 +550,100 @@ fun SettingsScreen(
                 }
             }
 
+            var dcEmulatorExpanded by remember { mutableStateOf(false) }
+            ExposedDropdownMenuBox(
+                expanded = dcEmulatorExpanded,
+                onExpandedChange = { dcEmulatorExpanded = it }
+            ) {
+                OutlinedTextField(
+                    value = dcEmulator.label,
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("Dreamcast Emulator") },
+                    supportingText = {
+                        Text("Where Dreamcast saves from the server download to. Saves from both are always read.")
+                    },
+                    trailingIcon = {
+                        ExposedDropdownMenuDefaults.TrailingIcon(dcEmulatorExpanded)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .menuAnchor()
+                )
+                ExposedDropdownMenu(
+                    expanded = dcEmulatorExpanded,
+                    onDismissRequest = { dcEmulatorExpanded = false }
+                ) {
+                    DcEmulatorChoice.values().forEach { choice ->
+                        DropdownMenuItem(
+                            text = { Text(choice.label) },
+                            onClick = {
+                                dcEmulator = choice
+                                dcEmulatorExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Xbox: the emulator whose saves are scanned (only one, so a
+            // device with both doesn't list each save twice).  The supporting
+            // text says which one Automatic found and what still stops
+            // GameSync reaching its saves (an unpatched APK, no disk yet).
+            val context = LocalContext.current
+            val xboxResolved = remember(xboxEmulator) { xboxEmulator.resolve(context) }
+            val xboxProblem = remember(xboxResolved, settings.saveDirOverrides) {
+                val external = Environment.getExternalStorageDirectory()
+                if (xboxResolved == XboxEmulatorChoice.X1BOX) {
+                    X1BoxEmulator.problem(external, settings.saveDirOverrides[X1BoxEmulator.EMULATOR_KEY])
+                } else {
+                    HakuXEmulator.problem(external, settings.saveDirOverrides[HakuXEmulator.EMULATOR_KEY])
+                }
+            }
+            val xboxInstalled = remember(xboxResolved) {
+                XboxEmulatorChoice.isInstalled(context, xboxResolved.packageName!!)
+            }
+            var xboxEmulatorExpanded by remember { mutableStateOf(false) }
+            ExposedDropdownMenuBox(
+                expanded = xboxEmulatorExpanded,
+                onExpandedChange = { xboxEmulatorExpanded = it }
+            ) {
+                OutlinedTextField(
+                    value = xboxEmulator.label,
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("Xbox Emulator") },
+                    supportingText = {
+                        val using = when {
+                            !xboxInstalled -> "Neither hakuX nor X1 BOX is installed."
+                            xboxResolved != xboxEmulator -> "Using ${xboxResolved.label} (installed)."
+                            else -> "Syncing ${xboxResolved.label} saves."
+                        }
+                        Text(if (xboxInstalled && xboxProblem != null) "$using $xboxProblem" else using)
+                    },
+                    trailingIcon = {
+                        ExposedDropdownMenuDefaults.TrailingIcon(xboxEmulatorExpanded)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .menuAnchor()
+                )
+                ExposedDropdownMenu(
+                    expanded = xboxEmulatorExpanded,
+                    onDismissRequest = { xboxEmulatorExpanded = false }
+                ) {
+                    XboxEmulatorChoice.values().forEach { choice ->
+                        DropdownMenuItem(
+                            text = { Text(choice.label) },
+                            onClick = {
+                                xboxEmulator = choice
+                                xboxEmulatorExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+
             // (Beetle Saturn per-core + CD per-content toggles moved to the
             // Emulator Configuration screen — they live with the rest of the
             // RetroArch knobs there.)
@@ -493,7 +653,7 @@ fun SettingsScreen(
             // --- Emulator Configuration link ---
             OutlinedButton(
                 onClick = onNavigateToEmulators,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().gsFocusRing()
             ) {
                 Text("Emulator Configuration →")
             }
@@ -539,7 +699,7 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Button(onClick = { showFolderPicker = true }) {
+                Button(onClick = { showFolderPicker = true }, modifier = Modifier.gsFocusRing()) {
                     Icon(
                         Icons.Default.FolderOpen,
                         contentDescription = null,
@@ -553,7 +713,7 @@ fun SettingsScreen(
             if (romScanDir.isNotBlank() && emudeckDir.isBlank()) {
                 OutlinedButton(
                     onClick = { romScanDir = "" },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().gsFocusRing()
                 ) {
                     Text("Clear ROM Directory")
                 }
@@ -563,7 +723,7 @@ fun SettingsScreen(
             val romScanResults by viewModel.romScanResults.collectAsState()
             OutlinedButton(
                 onClick = { viewModel.runRomScanDiagnostic(romScanDir) },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().gsFocusRing()
             ) {
                 Text("Test ROM Scan")
             }
@@ -574,7 +734,7 @@ fun SettingsScreen(
             val prepareMessage by viewModel.prepareFoldersMessage.collectAsState()
             OutlinedButton(
                 onClick = { viewModel.prepareRomFolders(romScanDir) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().gsFocusRing(),
                 enabled = effectiveRomScanDir.isNotBlank(),
             ) {
                 Text("Prepare ROM Folders")
@@ -590,7 +750,7 @@ fun SettingsScreen(
                 Text(
                     text = msg,
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF4CAF50),
+                    color = GsColors.Ok,
                 )
             }
             if (romScanResults.isNotEmpty()) {
@@ -605,7 +765,7 @@ fun SettingsScreen(
                     Text(
                         text = "${if (ok) "✓" else "✗"}  $system  —  $count ROM${if (count != 1) "s" else ""}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (ok) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (ok) GsColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -769,13 +929,13 @@ fun SettingsScreen(
                     Text(
                         text = "${if (found) "✓" else "✗"}  $path",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (found) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (found) GsColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             OutlinedButton(
                 onClick = { viewModel.checkRetroArchPaths() },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().gsFocusRing()
             ) {
                 Text("Diagnose RetroArch Paths")
             }
@@ -824,7 +984,9 @@ fun SettingsScreen(
                     beetleSaturnPerCoreFolder = settings.beetleSaturnPerCoreFolder,
                     cdGamesPerContentFolder = settings.cdGamesPerContentFolder,
                     segaCdSyncFormat = segaCdSyncFormat,
-                    ps2Emulator = ps2Emulator
+                    ps2Emulator = ps2Emulator,
+                    dcEmulator = dcEmulator,
+                    xboxEmulator = xboxEmulator
                 )
             }
         )
@@ -848,7 +1010,9 @@ fun SettingsScreen(
                     beetleSaturnPerCoreFolder = settings.beetleSaturnPerCoreFolder,
                     cdGamesPerContentFolder = settings.cdGamesPerContentFolder,
                     segaCdSyncFormat = segaCdSyncFormat,
-                    ps2Emulator = ps2Emulator
+                    ps2Emulator = ps2Emulator,
+                    dcEmulator = dcEmulator,
+                    xboxEmulator = xboxEmulator
                 )
             }
         )

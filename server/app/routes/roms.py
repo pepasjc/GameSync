@@ -1,6 +1,7 @@
 """ROM catalog endpoints.
 
-GET  /api/v1/roms              — List all ROMs in catalog (with optional filters)
+GET  /api/v1/roms              — List all ROMs in catalog (with optional filters:
+                                  system, search, has_save, has_ra, limit/offset)
 GET  /api/v1/roms/{title_id}   — Download a ROM file (with HTTP Range support)
                                   ?extract=cue  — CHD → CUE/BIN ZIP (PS1, Saturn, etc.)
                                   ?extract=psio — PS1 CHD/CUE → PSIO BIN/CU2 ZIP
@@ -12,6 +13,9 @@ GET  /api/v1/roms/{title_id}   — Download a ROM file (with HTTP Range support)
                                                  (installable on CFW 3DS AND usable in emulators)
                                   ?extract=decrypted_cci
                                                  3DS cart image → decrypted CCI for emulators
+                                  ?extract=nds  — DS ROM zipped as a single .nds → the raw
+                                                 .nds, inflated on the fly (DS homebrew
+                                                 client; a loose .nds streams as-is)
                                   PS3 .iso files: streamed raw (RPCS3 mounts ISO directly).
                                   PS3 bundle (subfolder containing .pkg files): streamed as
                                   ZIP_STORED archive of every file in the subfolder.  Loose
@@ -35,6 +39,7 @@ GET  /api/v1/roms/systems      — List systems with ROMs and counts
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -42,6 +47,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -254,10 +260,11 @@ def _save_dir_to_cache(temp_dir: Path, source_path: Path, fmt: str) -> Path:
 # never holds more than this much in RAM at a time, so 4GB ROMs over slow
 # WAN links cost ~1MB of process memory regardless of file size.
 _STREAM_CHUNK = 1 << 20
-from app.services import ctr_rom, ra_index, rom_scanner
+from app.services import ctr_rom, game_names, ra_index, rom_scanner, stored_zip
 from shared import wiiu_meta
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # ── System classification ────────────────────────────────────────────────────
 
@@ -308,6 +315,12 @@ _XBOX_DISC_EXTENSIONS = frozenset({'.cci', '.iso'})
 # 3DS cartridge images can be converted to CIA variants
 _3DS_SYSTEMS = frozenset({'3DS'})
 _3DS_CART_EXTENSIONS = frozenset({'.3ds', '.cci'})
+
+# Nintendo DS: libraries keep carts zipped (No-Intro style, one .nds per zip).
+# The DS itself has no room or CPU to spare for unzipping a 100+ MB ROM, so
+# ``?extract=nds`` inflates the single ROM member while streaming it.
+_NDS_SYSTEMS = frozenset({'NDS', 'DSI'})
+_NDS_ROM_EXTENSIONS = frozenset({'.nds', '.dsi', '.srl'})
 # Output filenames preserve the original ROM stem — only the extension changes.
 # Two formats only: a decrypted CIA (which is also installable on CFW 3DS
 # hardware, so one button covers both use-cases) and a decrypted CCI for
@@ -452,12 +465,20 @@ async def list_roms(
     system: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     has_save: Optional[bool] = Query(None),
+    has_ra: Optional[bool] = Query(
+        None,
+        description=(
+            "true: only ROMs with a RetroAchievements set (at least one "
+            "achievement, hash or title match); false: only the others"
+        ),
+    ),
     limit: Optional[int] = Query(None, ge=1, le=20000),
     offset: int = Query(0, ge=0),
 ):
     catalog = rom_scanner.get()
     if not catalog:
-        return {"roms": [], "total": 0, "offset": 0, "limit": limit, "has_more": False}
+        return {"roms": [], "total": 0, "offset": 0, "limit": limit,
+                "has_more": False, "has_ra": has_ra}
 
     entries = catalog.list_all()
 
@@ -474,6 +495,12 @@ async def list_roms(
             entries = [e for e in entries if storage.title_exists(e.title_id)]
         else:
             entries = [e for e in entries if not storage.title_exists(e.title_id)]
+
+    if has_ra is not None:
+        # Filtered here rather than by the client so a small device can page
+        # through only the games it asked for.
+        with_set = _paths_with_achievements(entries)
+        entries = [e for e in entries if (e.path in with_set) == has_ra]
 
     # `total` is always the full filtered count — essential for the client to
     # know whether to page further or show a "showing X of Y" hint.
@@ -519,6 +546,27 @@ async def list_roms(
         "offset": offset,
         "limit": limit,
         "has_more": has_more,
+        # Echoed so a client can tell the filter was applied (older servers
+        # ignore the parameter and omit this key).
+        "has_ra": has_ra,
+    }
+
+
+def _paths_with_achievements(entries) -> set[str]:
+    """Catalog paths whose RetroAchievements set has at least one achievement.
+
+    Same rule as the clients' RA badge: a registered hash with no set (0)
+    or an unreadable count (-1) earns nothing.  Title-only matches count,
+    like the MiSTer's RA-only view, since that is all disc systems get.
+    """
+    try:
+        found = ra_index.lookup([e.path for e in entries if e.path])
+    except Exception:  # noqa: BLE001 - a broken index must not break /roms
+        logger.exception("[roms] RA lookup for has_ra failed")
+        return set()
+    return {
+        path for path, data in found.items()
+        if (data.get("ra_achievements") or 0) > 0
     }
 
 
@@ -582,12 +630,15 @@ def _ps1_compute_disc_groups(entries) -> dict[str, tuple[int, int, str]]:
     ]
 
     # Only files carrying an explicit (Disc N) tag can form a multi-disc set,
-    # and the set must span at least two distinct disc numbers.  This keeps
+    # and the set must span at least two distinct disc numbers.  Keying by
+    # (title_id, variant_key) keeps same-serial editions (e.g. vanilla vs
+    # [Restored] or [T-En ...]) in separate multi-disc sets, and keeps
     # same-serial single-disc revisions (Alundra + Alundra (Rev 1)) separate.
-    tagged: dict[str, list] = {}
+    tagged: dict[tuple[str, str], list] = {}
     for e in ps1:
         if _ps1_has_disc_tag(e.filename):
-            tagged.setdefault(e.title_id, []).append(e)
+            key = (e.title_id, _ps1_disc_variant_key(e.filename))
+            tagged.setdefault(key, []).append(e)
 
     multi: dict[str, tuple[int, int, str]] = {}
     for group in tagged.values():
@@ -686,6 +737,12 @@ async def trigger_scan(request: Request, use_crc32: bool = Query(False)):
     catalog = rom_scanner.rescan(use_crc32=use_crc32)
     if not catalog:
         return {"status": "no_rom_dir", "count": 0}
+    # Same housekeeping as the periodic scan (zstd CHDs, RA index), in the
+    # background so the response doesn't wait for it.
+    import asyncio
+
+    from app.main import library_maintenance
+    asyncio.create_task(library_maintenance(catalog))
     return {"status": "ok", "count": len(catalog.entries)}
 
 
@@ -733,13 +790,36 @@ def _bundle_zip_for(entry, rom_dir: Path) -> Path | None:
     return zip_path
 
 
-def _serve_zip_member(zip_path: Path, rel_path: str) -> Response:
-    """Stream one member out of a zipped pack.
+# Zip compression methods a member can be served from: stored (0), deflate
+# (8, Python's zipfile) and zstd (93, the zstandard package - zipfile has no
+# zstd before Python 3.14, and Wii RVZ sets are often zipped with it).
+_ZIP_STORED, _ZIP_DEFLATED, _ZIP_ZSTD = 0, 8, 93
 
-    Members are addressed the way the manifest lists them — without the
-    single wrapping folder the pack may have been zipped with — so both
-    spellings are tried.  Deflated members stream through the decompressor;
-    no Range, since a compressed offset can't be seeked to.
+
+def _zip_member_data_offset(zip_path: Path, info: zipfile.ZipInfo) -> int:
+    """Where a member's (compressed) bytes start: past its local header."""
+    with open(zip_path, 'rb') as f:
+        f.seek(info.header_offset)
+        header = f.read(30)
+    if len(header) != 30 or header[:4] != b'PK\x03\x04':
+        raise zipfile.BadZipFile("bad local header")
+    name_len = int.from_bytes(header[26:28], 'little')
+    extra_len = int.from_bytes(header[28:30], 'little')
+    return info.header_offset + 30 + name_len + extra_len
+
+
+def _serve_zip_member(
+    zip_path: Path, rel_path: str, range_header: Optional[str] = None
+) -> Response:
+    """Stream one member out of a zip: a zipped pack's file, or the game in a
+    zipped ROM.
+
+    Members are addressed the way the manifest lists them - without the
+    single wrapping folder the pack may have been zipped with - so both
+    spellings are tried.  A stored member is a plain slice of the zip, so it
+    honours Range (resumable, segmented downloads); a deflated or zstd one
+    streams through its decompressor, without Range, since a compressed
+    offset can't be seeked to.
     """
     try:
         zf = zipfile.ZipFile(zip_path)
@@ -757,31 +837,77 @@ def _serve_zip_member(zip_path: Path, rel_path: str) -> Response:
             break
         except KeyError:
             continue
+    zf.close()
     if info is None or info.is_dir():
-        zf.close()
         return Response(status_code=404,
                         content=f"Bundle file not found: {rel_path}")
+    name = Path(info.filename).name
+    media_type = _content_type(info.filename)
+    disposition = {'Content-Disposition': f'attachment; filename="{name}"'}
+    try:
+        offset = _zip_member_data_offset(zip_path, info)
+    except (OSError, zipfile.BadZipFile) as exc:
+        return Response(status_code=422, content=f"Can't read {info.filename}: {exc}")
 
-    def _iter():
-        try:
-            with zf.open(info) as fh:
+    if info.compress_type == _ZIP_STORED:
+        size = info.file_size
+        start, end = 0, size - 1
+        status = 200
+        headers = dict(disposition, **{'Accept-Ranges': 'bytes'})
+        if range_header:
+            start, end = _parse_range(range_header, size)
+            if start is None:
+                return Response(status_code=416, headers={'Content-Range': f'bytes */{size}'})
+            status = 206
+            headers['Content-Range'] = f'bytes {start}-{end}/{size}'
+        length = end - start + 1 if size else 0
+        headers['Content-Length'] = str(length)
+
+        def _slice():
+            with open(zip_path, 'rb') as f:
+                f.seek(offset + start)
+                remaining = length
+                while remaining > 0:
+                    buf = f.read(min(_STREAM_CHUNK, remaining))
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    yield buf
+
+        return StreamingResponse(_slice(), status_code=status, media_type=media_type,
+                                 headers=headers)
+
+    if info.compress_type == _ZIP_DEFLATED:
+        def _inflate():
+            with zipfile.ZipFile(zip_path) as z, z.open(info) as fh:
                 while True:
                     buf = fh.read(_STREAM_CHUNK)
                     if not buf:
                         break
                     yield buf
-        finally:
-            zf.close()
+        body = _inflate()
+    elif info.compress_type == _ZIP_ZSTD:
+        import zstandard
 
-    return StreamingResponse(
-        _iter(),
-        media_type=_content_type(info.filename),
-        headers={
-            'Content-Length': str(info.file_size),
-            'Content-Disposition':
-                f'attachment; filename="{Path(info.filename).name}"',
-        },
-    )
+        def _unzstd():
+            with open(zip_path, 'rb') as f:
+                f.seek(offset)
+                reader = zstandard.ZstdDecompressor().stream_reader(
+                    f, read_across_frames=True, closefd=False)
+                remaining = info.file_size
+                while remaining > 0:
+                    buf = reader.read(min(_STREAM_CHUNK, remaining))
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    yield buf
+        body = _unzstd()
+    else:
+        return Response(status_code=422,
+                        content=f"Can't extract {info.filename}: "
+                                f"unsupported zip compression {info.compress_type}")
+    return StreamingResponse(body, media_type=media_type,
+                             headers=dict(disposition, **{'Content-Length': str(info.file_size)}))
 
 
 def _bundle_manifest_files(entry) -> list[dict]:
@@ -994,7 +1120,7 @@ async def rom_manifest(rom_key: str):
     if not file_path.is_file():
         return JSONResponse(status_code=404,
                             content={"detail": "ROM file missing on disk"})
-    return {
+    manifest = {
         "rom_id": entry.rom_id,
         "is_bundle": False,
         "name": entry.name,
@@ -1002,6 +1128,18 @@ async def rom_manifest(rom_key: str):
         "total_size": file_path.stat().st_size,
         "files": [{"name": entry.filename, "size": file_path.stat().st_size}],
     }
+    if file_path.suffix.lower() == '.zip':
+        # what is inside, for a client that wants one member via /file/<name>
+        try:
+            with zipfile.ZipFile(file_path) as zf:
+                manifest["members"] = [
+                    {"name": i.filename, "size": i.file_size,
+                     "compression": i.compress_type}
+                    for i in zf.infolist() if not i.is_dir()
+                ]
+        except (OSError, zipfile.BadZipFile):
+            pass
+    return manifest
 
 
 @router.api_route("/roms/{rom_key}/file/{rel_path:path}",
@@ -1030,13 +1168,18 @@ async def download_bundle_file(
                 break
     if not entry:
         return Response(status_code=404, content=f"ROM not found: {rom_key}")
-    if not getattr(entry, 'is_bundle', False):
-        return Response(status_code=400,
-                        content="ROM is not a bundle; use /roms/<rom_id>")
-
     rom_dir = settings.rom_dir
     if rom_dir is None:
         return Response(status_code=404, content="ROM directory not configured")
+    if not getattr(entry, 'is_bundle', False):
+        # a zipped single-file ROM: its members, e.g. the .rvz in a Wii zip
+        zip_path = rom_dir / entry.path
+        if zip_path.suffix.lower() != '.zip' or not zip_path.is_file():
+            return Response(status_code=400,
+                            content="ROM is not a bundle; use /roms/<rom_id>")
+        if rel_path.startswith("/") or ".." in Path(rel_path).parts:
+            return Response(status_code=400, content="Bad bundle file path")
+        return _serve_zip_member(zip_path, rel_path, range_header)
 
     bundle_dir = _bundle_dir_for(entry, rom_dir)
     if bundle_dir is None:
@@ -1044,7 +1187,7 @@ async def download_bundle_file(
         if zip_path is not None:
             if rel_path.startswith("/") or ".." in Path(rel_path).parts:
                 return Response(status_code=400, content="Bad bundle file path")
-            return _serve_zip_member(zip_path, rel_path)
+            return _serve_zip_member(zip_path, rel_path, range_header)
         return Response(status_code=404,
                         content="Bundle directory missing on disk")
 
@@ -1269,6 +1412,9 @@ async def download_rom(
 
     if extract:
         fmt = extract.lower()
+        if fmt == 'nds' and sys_up in _NDS_SYSTEMS:
+            return _serve_nds_rom(file_path, range_header,
+                                  head_only=request.method == 'HEAD')
         if sys_up in _XBOX_SYSTEMS and fmt in _XBOX_EXTRACT_SPECS:
             # Xbox CCI/ISO conversions go through the templated command
             # runner or a no-op direct stream when the source already
@@ -1307,6 +1453,91 @@ async def download_rom(
     if range_header:
         return _serve_range(file_path, file_size, content_type, range_header)
     return _serve_full(file_path, file_size, content_type)
+
+
+# ── Nintendo DS: the .nds out of a single-ROM zip ───────────────────────────
+
+def _attachment_header(name: str) -> str:
+    """Content-Disposition for ``name``; header values must be latin-1."""
+    ascii_name = name.encode('ascii', 'replace').decode('ascii').replace('"', "'")
+    if ascii_name == name:
+        return f'attachment; filename="{name}"'
+    from urllib.parse import quote
+    return (f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(name)}")
+
+
+def _serve_nds_rom(file_path: Path, range_header: Optional[str],
+                   head_only: bool = False) -> Response:
+    """Serve a playable .nds for ``?extract=nds``.
+
+    A loose .nds/.dsi goes out as-is (Range included).  A zip must hold
+    exactly one DS ROM, which is inflated while it streams, so the server
+    never writes a temp copy and the client gets the exact ROM size up
+    front.  No Range on that path: a deflated offset can't be seeked to.
+    """
+    suffix = file_path.suffix.lower()
+    if suffix in _NDS_ROM_EXTENSIONS:
+        file_size = file_path.stat().st_size
+        if range_header:
+            return _serve_range(file_path, file_size,
+                                'application/octet-stream', range_header)
+        return _serve_full(file_path, file_size, 'application/octet-stream')
+    if suffix != '.zip':
+        return Response(
+            status_code=415,
+            content=f"Can't extract a DS ROM from a {suffix or 'extensionless'} "
+                    "file; only .zip is supported",
+        )
+
+    try:
+        zf = zipfile.ZipFile(file_path)
+    except (OSError, zipfile.BadZipFile):
+        return Response(status_code=422, content="ZIP archive unreadable")
+    members = [
+        info for info in zf.infolist()
+        if not info.is_dir()
+        and Path(info.filename).suffix.lower() in _NDS_ROM_EXTENSIONS
+        and not Path(info.filename).name.startswith('._')
+    ]
+    if len(members) != 1:
+        zf.close()
+        return Response(
+            status_code=422,
+            content=f"ZIP archive must contain exactly one .nds ROM "
+                    f"(found {len(members)})",
+        )
+    info = members[0]
+    headers = {
+        'Content-Length': str(info.file_size),
+        'Content-Disposition': _attachment_header(Path(info.filename).name),
+    }
+    if head_only:
+        zf.close()
+        return Response(status_code=200, headers=headers,
+                        media_type='application/octet-stream')
+    try:
+        # Opened here so an encrypted member or an unsupported compression
+        # method is a clean error instead of a truncated 200.
+        fh = zf.open(info)
+    except (NotImplementedError, RuntimeError, zipfile.BadZipFile) as exc:
+        zf.close()
+        return Response(status_code=422,
+                        content=f"Can't extract {info.filename}: {exc}")
+
+    def _iter():
+        try:
+            while True:
+                buf = fh.read(_STREAM_CHUNK)
+                if not buf:
+                    break
+                yield buf
+        finally:
+            fh.close()
+            zf.close()
+
+    return StreamingResponse(_iter(), media_type='application/octet-stream',
+                             headers=headers)
 
 
 # ── Extract helpers — common cleanup + streaming ────────────────────────────
@@ -1928,12 +2159,18 @@ def _ps1_clean_title(name: str) -> str:
 # ``Foo (Disc 2) [ENG].chd`` → 2.  Falls back to 1 for files without a
 # disc tag (single-disc games or non-standard naming).
 _PS1_DISC_NUM_RE = re.compile(
-    r'\(\s*[Dd]is[ck]\s+(\d+)\s*(?:of\s+\d+)?\s*\)',
+    r'\s*[\(\[]\s*Dis[ck]\s*(\d+)\s*(?:of\s+\d+)?\s*[\)\]]',
+    re.IGNORECASE,
 )
+
+_PS1_ROM_EXTS = frozenset({
+    '.chd', '.cue', '.bin', '.iso', '.img', '.mdf', '.ccd', '.sub',
+    '.zip', '.7z', '.rar', '.pbp', '.vcd', '.cu2',
+})
 
 
 def _ps1_disc_number(filename: str) -> int:
-    m = _PS1_DISC_NUM_RE.search(filename)
+    m = _PS1_DISC_NUM_RE.search(filename or '')
     return int(m.group(1)) if m else 1
 
 
@@ -1947,6 +2184,25 @@ def _ps1_has_disc_tag(filename: str) -> bool:
     return bool(_PS1_DISC_NUM_RE.search(filename or ''))
 
 
+def _ps1_disc_variant_key(filename: str) -> str:
+    """Release-variant key for grouping sibling discs of one PS1 edition.
+
+    Drops the recognised ROM extension and ``(Disc N)`` tag while keeping
+    region, revision, hack and translation tags (e.g. ``[Restored]``,
+    ``(Rev 1)``, ``[T-En ...]``) so two multi-disc editions that share a PS1
+    serial stay separate sets instead of merging into one oversized group.
+    """
+    text = str(filename or '').strip()
+    suffix = Path(text).suffix
+    if suffix.lower() in _PS1_ROM_EXTS:
+        stem, ext = text[: -len(suffix)], suffix.lower()
+    else:
+        stem, ext = text, ''
+    cleaned = _PS1_DISC_NUM_RE.sub('', stem)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return f'{cleaned.casefold()}|{ext}'
+
+
 def _ps1_normalize_gamecode(value: str | None) -> str:
     """Strip non-alphanumerics and uppercase.  pop-fe + popstation expect
     the canonical PS1 product code form (``SCUS94503``, 9 chars, no dash);
@@ -1955,6 +2211,35 @@ def _ps1_normalize_gamecode(value: str | None) -> str:
     if not value:
         return ''
     return re.sub(r'[^A-Za-z0-9]', '', value).upper()
+
+
+_PS1_GAMECODE_RE = re.compile(r'^[A-Z]{4}\d{5}$')
+# Stand-in for ``{gamecode}`` when the disc has no known product code;
+# ``_ps1_drop_unknown_gamecode`` removes it from the argv again.
+_PS1_GAMECODE_UNKNOWN = '\x00gamecode\x00'
+
+
+def _ps1_drop_unknown_gamecode(cmd: list[str]) -> list[str]:
+    """Remove the game-id option from an expanded converter argv.
+
+    Handles both ``--game_id {gamecode}`` and ``--game_id={gamecode}``.
+    A positional ``{gamecode}`` with no option in front of it can't be
+    dropped, so it gets the generic ``SLUS00000`` placeholder instead.
+    """
+    out: list[str] = []
+    for part in cmd:
+        if part == _PS1_GAMECODE_UNKNOWN:
+            if out and out[-1].startswith('-'):
+                out.pop()
+            else:
+                out.append('SLUS00000')
+            continue
+        if _PS1_GAMECODE_UNKNOWN in part:
+            if part.startswith('-'):
+                continue
+            part = part.replace(_PS1_GAMECODE_UNKNOWN, 'SLUS00000')
+        out.append(part)
+    return out
 
 
 def _ps1_disc_siblings(entry) -> list:
@@ -1982,11 +2267,13 @@ def _ps1_disc_siblings(entry) -> list:
     catalog = rom_scanner.get()
     if catalog is None:
         return [entry]
+    variant_key = _ps1_disc_variant_key(entry.filename)
     siblings = [
         e for e in catalog.list_all()
         if (e.system or '').upper() in _PS1_EBOOT_SYSTEMS
         and e.title_id == title_id
         and _ps1_has_disc_tag(e.filename)
+        and _ps1_disc_variant_key(e.filename) == variant_key
     ]
     if len(siblings) <= 1 or len({_ps1_disc_number(e.filename) for e in siblings}) < 2:
         return [entry]
@@ -2076,10 +2363,23 @@ async def _extract_ps1_eboot(source_path: Path, system: str, entry) -> Response:
     tmpdir = tempfile.mkdtemp(prefix='ps1_eboot_', dir=_conversion_tmp_dir())
 
     title = entry.name or _ps1_clean_title(disc_paths[0].name)
-    gamecode = (
-        _ps1_normalize_gamecode(entry.title_id)
-        or _ps1_normalize_gamecode(_extract_ps1_serial_from_filename(disc_paths[0].name))
-        or 'SLUS00000'  # last-resort placeholder; pop-fe still emits a PBP
+    # A hand-tagged serial (``Game [SLUS-00748]``) is identity, not title.
+    title = game_names.strip_tagged_psx_serial(title) or title
+    # Only a real product code may reach the converter.  A hack or fan
+    # edition with no DAT match is catalogued under a slug title_id
+    # (``PS1_resident_evil_2_ultimate_edition``); pop-fe indexes its
+    # gamelist with whatever --game_id says and dies with a KeyError on
+    # anything it doesn't know.  Without --game_id it reads the serial off
+    # the disc itself, so an unknown code drops the option entirely.
+    gamecode = next(
+        (
+            code for code in (
+                _ps1_normalize_gamecode(entry.title_id),
+                _ps1_normalize_gamecode(_extract_ps1_serial_from_filename(disc_paths[0].name)),
+            )
+            if _PS1_GAMECODE_RE.match(code)
+        ),
+        '',
     )
     primary = disc_paths[0]
 
@@ -2096,9 +2396,11 @@ async def _extract_ps1_eboot(source_path: Path, system: str, entry) -> Response:
             output_dir=str(stage),
             stem=primary.stem,
             title=title,
-            gamecode=gamecode,
+            gamecode=gamecode or _PS1_GAMECODE_UNKNOWN,
             compression='9',
         )
+        if not gamecode:
+            cmd = _ps1_drop_unknown_gamecode(cmd)
         # pop-fe + ATRAC3 encoding + asset fetching can take 5-15 min
         # per disc on a Pi — give multi-disc runs a full hour.  Run with
         # ``cwd`` set to the configured pop-fe source tree so its
@@ -2508,7 +2810,7 @@ def _psio_cache_key(sources: list[Path]) -> str:
         for p in files:
             st = p.stat()
             parts.append(f"{p.absolute()}|{st.st_mtime_ns}|{st.st_size}")
-    payload = '\n'.join(parts) + '|psio'
+    payload = '\n'.join(parts) + '|psio-cu2r2'   # cu2r2: Cue2cu2-format sheets (zips cached before had a broken .cu2)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
 
 
@@ -2588,6 +2890,10 @@ def _parse_cue_for_psio(cue_path: Path) -> tuple[list[dict], list[Path]]:
                 'indexes': [],
             }
             tracks.append(current_track)
+        elif command == 'PREGAP':
+            if current_track is None or len(tokens) < 2:
+                raise ValueError(f"PREGAP appears before TRACK in {cue_path.name}")
+            current_track['pregap'] = _cue_time_to_frames(tokens[1])
         elif command == 'INDEX':
             if current_track is None or len(tokens) < 3:
                 raise ValueError(f"INDEX appears before TRACK in {cue_path.name}")
@@ -2613,65 +2919,61 @@ def _parse_cue_for_psio(cue_path: Path) -> tuple[list[dict], list[Path]]:
     return tracks, resolved
 
 
-def _cue_track_control_adr(mode: str) -> str:
-    return '01' if mode.upper() == 'AUDIO' else '41'
-
-
-def _cu2_adjusted_frame(track_no: int, frame: int, revision: int = 2) -> int:
-    # Cue2cu2's default revision is v2, where PSIO expects track 1 times
-    # shifted back by the standard 2-second lead-in.
-    if track_no == 1 and revision == 2:
-        return max(0, frame - 150)
-    return max(0, frame)
+def _cu2_time_alt(frames: int) -> str:
+    """Timecode in the notation PSIO's Systems Console writes for track positions:
+    a position on a whole second is written as MM:SS-1:75 instead of MM:SS:00."""
+    frames = max(0, int(frames))
+    if frames == 0 or frames % 75:
+        return _frames_to_cu2_time(frames)
+    seconds = frames // 75 - 1
+    return f"{seconds // 60:02d}:{seconds % 60:02d}:75"
 
 
 def _cue_to_cu2_text(cue_path: Path) -> tuple[str, list[Path]]:
+    """CU2 sheet for PSIO, byte for byte what Cue2cu2 writes by default (format
+    revision 2, compatibility mode = what PSIO's Systems Console produces):
+
+        ntracks N
+        size      <image length>
+        data1     00:02:00
+        pregapNN  <INDEX 00 + 2 s>         one pair per track 2..N
+        trackNN   <INDEX 01 + 2 s>
+        (blank line)
+        trk end   <image length + 2 s>     no line break after it
+
+    CRLF line endings; pregap/track/end positions use the MM:SS-1:75 notation.
+    A track whose pregap is a PREGAP command (not stored in the image) gets a
+    zero-length pregap, as Cue2cu2 does.
+    """
     tracks, refs = _parse_cue_for_psio(cue_path)
-    sector_size = _CUE_SECTOR_SIZE_BY_MODE.get(str(tracks[0]['mode']).upper(), 2352)
-    total_frames = refs[0].stat().st_size // sector_size
-
-    events: list[dict] = []
-    for track in tracks:
-        for index in track['indexes']:
-            events.append(
-                {
-                    'track': track,
-                    'index': index['number'],
-                    'frame': index['frame'],
-                }
-            )
-    if not events:
-        raise ValueError(f"No INDEX entries found in {cue_path.name}")
-    events.sort(key=lambda e: (e['frame'], e['track']['number'], e['index']))
-
-    pregaps = {
-        track['number']: next(
-            (idx['frame'] for idx in track['indexes'] if idx['number'] == 0),
-            0,
+    size_bytes = refs[0].stat().st_size
+    if size_bytes % 2352:
+        raise ValueError(
+            f"{refs[0].name} is not a MODE2/2352 image ({size_bytes} bytes); PSIO needs raw 2352-byte sectors"
         )
-        for track in tracks
-    }
+    total = size_bytes // 2352
 
-    lines: list[str] = []
-    for i, event in enumerate(events):
-        track = event['track']
+    lines = [
+        f"ntracks {len(tracks)}",
+        f"size      {_frames_to_cu2_time(total)}",
+        "data1     00:02:00",
+    ]
+    for track in sorted(tracks, key=lambda t: int(t['number']))[1:]:
         track_no = int(track['number'])
-        index_no = int(event['index'])
-        frame = int(event['frame'])
-        next_frame = (
-            int(events[i + 1]['frame']) if i + 1 < len(events) else total_frames
-        )
-        length = max(0, next_frame - frame)
-        offset = _cu2_adjusted_frame(track_no, frame)
-        pregap = _cu2_adjusted_frame(track_no, pregaps.get(track_no, 0))
-        lines.append(
-            f"{track_no:02d}_{index_no:02d} "
-            f"{_cue_track_control_adr(str(track['mode']))} "
-            f"{_frames_to_cu2_time(offset)} "
-            f"{_frames_to_cu2_time(pregap)} "
-            f"{_frames_to_cu2_time(length)}"
-        )
-    return '\n'.join(lines) + '\n', refs
+        idx = {int(i['number']): int(i['frame']) for i in track['indexes']}
+        if 1 not in idx:
+            raise ValueError(f"Track {track_no} has no INDEX 01 in {cue_path.name}")
+        start = idx[1] + 150
+        if 0 in idx:
+            pregap = idx[0] + 150
+        elif 'pregap' in track:
+            pregap = start
+        else:
+            raise ValueError(f"Track {track_no} has no pregap (INDEX 00) in {cue_path.name}")
+        lines.append(f"pregap{track_no:02d}  {_cu2_time_alt(pregap)}")
+        lines.append(f"track{track_no:02d}   {_cu2_time_alt(start)}")
+    text = "\r\n".join(lines) + "\r\n\r\ntrk end   " + _cu2_time_alt(total + 150)
+    return text, refs
 
 
 def _psio_find_cue(source_dir: Path) -> Path:
@@ -2721,12 +3023,65 @@ def _ps1_psio_base_name(name: str) -> str:
     return cleaned or 'game'
 
 
+# chdman extractcd is CPU-bound (~12 MB/s on a Pi 4, about a minute per PS1
+# disc), so the discs of one set convert side by side.  Two at a time: more
+# would crowd the Pi that also serves everything else.
+_PSIO_PARALLEL_DISCS = 2
+
+# One conversion per output: a second request for the same game waits for the
+# first instead of running chdman again.  Thread locks, taken in the executor,
+# so they don't depend on which event loop the request runs on.
+_psio_locks: dict[str, threading.Lock] = {}
+_psio_locks_guard = threading.Lock()
+
+_PSIO_MANIFEST = 'manifest.json'
+
+
+def _psio_manifest_members(out_dir: Path) -> tuple[str, list] | None:
+    """(zip name, members) of a finished PSIO output folder, or ``None``.
+
+    The manifest is written last, so a folder without one (crash, power cut)
+    is never served.  Members named by absolute path (BINs streamed from a
+    CUE/BIN source) must still be the size recorded.
+    """
+    try:
+        manifest = json.loads((out_dir / _PSIO_MANIFEST).read_text(encoding='utf-8'))
+        members = []
+        for m in manifest['members']:
+            path = Path(m['path'])
+            if not path.is_absolute():
+                path = out_dir / path
+            if path.stat().st_size != int(m['size']):
+                return None
+            members.append(stored_zip.Member(m['name'], int(m['size']), int(m['crc']), path=path))
+        return str(manifest['zip_name']), members
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _psio_stream_response(zip_name: str, members: list, cleanup_dir: str | None = None) -> Response:
+    return StreamingResponse(
+        stored_zip.stream(members),
+        media_type='application/zip',
+        headers={
+            'Content-Length': str(stored_zip.total_size(members)),
+            'Content-Disposition': f'attachment; filename="{zip_name}"',
+        },
+        background=BackgroundTask(_cleanup_dir, cleanup_dir) if cleanup_dir else None,
+    )
+
+
 async def _extract_ps1_psio(system: str, entry) -> Response:
     """Convert PS1 source discs into PSIO-ready BIN/CU2 ZIP output.
 
     Loose multi-disc catalog rows are grouped by shared PS1 serial/title_id,
     matching the EBOOT path.  PS1 bundle rows are supported too: each bundle
     directory must contain exactly one CUE for the disc.
+
+    The output is cached as a folder (CHD discs extracted to BIN, the CU2
+    sheets, MULTIDISC.LST) plus a manifest, and sent as a STORED ZIP built on
+    the fly (``stored_zip``), so no ZIP copy of the BINs is ever written.  A
+    CUE/BIN source's BIN is streamed from the ROM folder as it is.
     """
     if system not in _PS1_EBOOT_SYSTEMS:
         return Response(status_code=400, content=f"PSIO extraction is only for PS1 (got {system})")
@@ -2745,71 +3100,108 @@ async def _extract_ps1_psio(system: str, entry) -> Response:
         return Response(status_code=503, content="chdman not installed. Run: sudo apt install mame-tools")
 
     cache_key = _psio_cache_key(sources)
+    with _psio_locks_guard:
+        lock = _psio_locks.setdefault(cache_key, threading.Lock())
+    await asyncio.get_event_loop().run_in_executor(None, lock.acquire)
+    try:
+        return await _extract_ps1_psio_locked(entry, source_pairs, cache_key)
+    finally:
+        lock.release()
+
+
+async def _extract_ps1_psio_locked(entry, source_pairs, cache_key: str) -> Response:
+    cache = _conversion_cache_dir()
+    cached_dir = cache / f"ps1_psio_{cache_key}" if cache is not None else None
+    if cached_dir is not None:
+        found = _psio_manifest_members(cached_dir)
+        if found is not None:
+            return _psio_stream_response(*found)
+    # ZIPs cached by earlier server versions are still good.
     cached = _lookup_cached_by_key('ps1_psio', cache_key, '.zip')
     if cached is not None:
         return _stream_file_response(cached, 'application/zip')
 
     tmpdir = tempfile.mkdtemp(prefix='psio_extract_', dir=_conversion_tmp_dir())
-    tmp = Path(tmpdir)
-    zip_path = tmp / f"{_safe_archive_stem(entry.name or entry.filename or 'psio')}.zip"
+    out = Path(tmpdir)
+    zip_name = f"{_safe_archive_stem(entry.name or entry.filename or 'psio')}.zip"
 
     multi = len(source_pairs) > 1
     base_name = _ps1_psio_base_name(entry.name or entry.filename or 'psio')
 
-    def _run() -> Path:
-        extract_root = tmp / 'extract'
-        extract_root.mkdir()
-        bin_names: list[str] = []
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
-            for index, (sibling, source) in enumerate(source_pairs, start=1):
-                if source.is_dir():
-                    cue_path = _psio_find_cue(source)
-                elif source.suffix.lower() == '.chd':
-                    disc_dir = extract_root / f"disc_{index:02d}"
-                    disc_dir.mkdir()
-                    cue_path = disc_dir / f"{source.stem}.cue"
-                    result = subprocess.run(
-                        ['chdman', 'extractcd', '-i', str(source), '-o', str(cue_path)],
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                    )
-                    if result.returncode != 0:
-                        raise RuntimeError(
-                            result.stderr.strip() or result.stdout.strip() or 'chdman failed'
-                        )
-                elif source.suffix.lower() == '.cue':
-                    cue_path = source
-                else:
-                    raise ValueError(
-                        "PSIO extraction requires CHD or monolithic CUE/BIN sources "
-                        f"(got {source.name})"
-                    )
+    def _disc_cue(index: int, source: Path) -> Path:
+        if source.is_dir():
+            return _psio_find_cue(source)
+        if source.suffix.lower() == '.cue':
+            return source
+        if source.suffix.lower() != '.chd':
+            raise ValueError(
+                "PSIO extraction requires CHD or monolithic CUE/BIN sources "
+                f"(got {source.name})"
+            )
+        cue_path = out / f"disc_{index:02d}.cue"
+        result = subprocess.run(
+            ['chdman', 'extractcd', '-i', str(source), '-o', str(cue_path)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'chdman failed')
+        return cue_path
 
-                cu2_text, referenced_files = _cue_to_cu2_text(cue_path)
-                # PSIO wants every disc flat in one game folder with matching
-                # BIN/CU2 stems plus a MULTIDISC.LST — no per-disc subfolders.
-                if multi:
-                    disc_no = _ps1_disc_number(sibling.filename)
-                    disc_suffix = f' (Disc {disc_no})'
-                else:
-                    disc_suffix = ''
-                # PSIO rejects filenames > 60 chars; leave room for the disc
-                # suffix and the .bin/.cu2 extension (4 chars).
-                limit = max(1, PSIO_MAX_FILENAME - len(disc_suffix) - 4)
-                trimmed = base_name if len(base_name) <= limit else base_name[:limit].rstrip(' ._')
-                out_base = f"{trimmed}{disc_suffix}"
-                zf.writestr(f"{out_base}.cu2", cu2_text)
-                # _parse_cue_for_psio enforces a single monolithic BIN.
-                for ref in referenced_files:
-                    zf.write(ref, f"{out_base}.bin")
-                bin_names.append(f"{out_base}.bin")
-            if multi:
-                zf.writestr('MULTIDISC.LST', '\r\n'.join(bin_names) + '\r\n')
-        return zip_path
+    def _run() -> tuple[list, list[dict]]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=_PSIO_PARALLEL_DISCS) as pool:
+            cues = list(pool.map(
+                lambda item: _disc_cue(item[0], item[1][1]),
+                enumerate(source_pairs, start=1),
+            ))
+
+        members: list = []
+        manifest: list[dict] = []
+        bin_names: list[str] = []
+
+        def _add_text(name: str, text: str) -> None:
+            path = out / name
+            path.write_bytes(text.encode('ascii'))
+            m = stored_zip.file_member(name, path)
+            members.append(m)
+            manifest.append({'name': name, 'path': name, 'size': m.size, 'crc': m.crc})
+
+        for (sibling, _source), cue_path in zip(source_pairs, cues):
+            cu2_text, referenced_files = _cue_to_cu2_text(cue_path)
+            # PSIO wants every disc flat in one game folder with matching
+            # BIN/CU2 stems plus a MULTIDISC.LST — no per-disc subfolders.
+            disc_suffix = f' (Disc {_ps1_disc_number(sibling.filename)})' if multi else ''
+            # PSIO rejects filenames > 60 chars; leave room for the disc
+            # suffix and the .bin/.cu2 extension (4 chars).
+            limit = max(1, PSIO_MAX_FILENAME - len(disc_suffix) - 4)
+            trimmed = base_name if len(base_name) <= limit else base_name[:limit].rstrip(' ._')
+            out_base = f"{trimmed}{disc_suffix}"
+            _add_text(f"{out_base}.cu2", cu2_text)
+            # _parse_cue_for_psio enforces a single monolithic BIN.
+            bin_path = referenced_files[0]
+            m = stored_zip.file_member(f"{out_base}.bin", bin_path)
+            members.append(m)
+            # A BIN chdman wrote lives in the output folder; a CUE/BIN
+            # source's BIN stays in the ROM folder and is named absolutely.
+            inside = bin_path.parent == out
+            manifest.append({
+                'name': m.name,
+                'path': bin_path.name if inside else str(bin_path.resolve()),
+                'size': m.size,
+                'crc': m.crc,
+            })
+            bin_names.append(m.name)
+        if multi:
+            _add_text('MULTIDISC.LST', '\r\n'.join(bin_names) + '\r\n')
+        for cue in out.glob('disc_*.cue'):
+            cue.unlink()
+        return members, manifest
 
     try:
-        out_path = await asyncio.get_event_loop().run_in_executor(None, _run)
+        members, manifest = await asyncio.get_event_loop().run_in_executor(None, _run)
     except ValueError as exc:
         _cleanup_dir(tmpdir)
         return Response(status_code=400, content=str(exc))
@@ -2820,8 +3212,37 @@ async def _extract_ps1_psio(system: str, entry) -> Response:
         _cleanup_dir(tmpdir)
         return Response(status_code=504, content="Conversion timed out (>10 min)")
 
-    cached_path = _save_to_cache_by_key(out_path, 'ps1_psio', cache_key, '.zip')
-    return _stream_file_response(cached_path, 'application/zip', cleanup_dir=tmpdir)
+    if not stored_zip.fits(members):
+        # Past 4 GiB: build a ZIP64 file the old way.
+        def _zip64() -> Path:
+            zip_path = out / zip_name
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for m in members:
+                    zf.write(m.path, m.name)
+            return zip_path
+
+        zip_path = await asyncio.get_event_loop().run_in_executor(None, _zip64)
+        cached_path = _save_to_cache_by_key(zip_path, 'ps1_psio', cache_key, '.zip')
+        return _stream_file_response(cached_path, 'application/zip', cleanup_dir=tmpdir)
+
+    (out / _PSIO_MANIFEST).write_text(
+        json.dumps({'zip_name': zip_name, 'members': manifest}), encoding='utf-8'
+    )
+    if cached_dir is not None:
+        try:
+            if cached_dir.exists():
+                shutil.rmtree(cached_dir, ignore_errors=True)
+            shutil.move(str(out), str(cached_dir))
+            found = _psio_manifest_members(cached_dir)
+            if found is not None:
+                return _psio_stream_response(*found)
+        except OSError:
+            pass
+    found = _psio_manifest_members(out)
+    if found is None:
+        _cleanup_dir(tmpdir)
+        return Response(status_code=500, content="Conversion failed: output vanished")
+    return _psio_stream_response(*found, cleanup_dir=tmpdir)
 
 
 # ── PSP CHD → ISO / CSO ──────────────────────────────────────────────────────
@@ -3214,6 +3635,10 @@ def _extract_formats_for_entry(entry) -> tuple[str | None, list[str]]:
         return '3ds', list(_3DS_EXTRACT_FORMATS)
     elif sys_up in _XBOX_SYSTEMS and suffix in _XBOX_DISC_EXTENSIONS:
         return 'xbox', list(_XBOX_EXTRACT_FORMATS)
+    elif sys_up in _NDS_SYSTEMS and suffix == '.zip':
+        # Only listed, never preferred: every other client unzips DS ROMs
+        # itself and must keep getting the zip by default.
+        return None, ['nds']
 
     return None, []
 

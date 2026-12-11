@@ -1,5 +1,6 @@
-# DuckStation patch tool artifacts (pulled APKs, keystore, decoded smali, apktool jar)
+# APK patch tool artifacts (pulled APKs, keystores, decoded smali, apktool jar)
 tools/ds_patch_work/
+tools/xbox_patch_work/
 tools/apktool.jar
 tmp_ds_patch/
 
@@ -33,6 +34,7 @@ server/data/archive/
 
 # ds build artifacts
 ds/build/
+ds/build_dsi/
 ds/*.nds
 ds/*.srl
 ds/*.elf
@@ -94,6 +96,7 @@ desktop/.ra_cache/
 
 # others
 *.json
+!ps5/sce_sys/param.json
 *.exe
 *.bak
 *.lst
@@ -180,3 +183,34 @@ server/restic-backup.log
 ps2/_mmce_src/
 ps2/source/irx_mods.c
 ps2/include/irx_mods.h
+
+# Scratch / local-only files
+.tmp*
+.msu_*
+.nointro_*
+.vmu_split/
+ALIAS_MAPPING_OVERALL.md
+NES_ALIAS_PROGRESS.md
+/analyze_algo.py
+/compare_saves.py
+/debug_decrypt.py
+/inspect_sfo.py
+/verify_decrypt.py
+/test_parse*.c
+/tmp_*.txt
+/en-roms2025*
+/wiiu_names.csv
+/wiiu_unnamed.csv
+/*-ap*.sh
+/*-ap.sh
+/setup-ap-nm.sh
+/update-wlan0-service.sh
+/wifi-ap-setup.service
+/install-*-rpi.sh
+desktop/output.txt
+gc/*.raw
+gc/_Arcade/
+mister/tools/fb_capture.*
+server/.env.backup.example
+tools/chd_zstd_pending.txt
+tools/*.log

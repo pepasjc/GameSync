@@ -224,7 +224,7 @@ def test_install_writes_name_txt_for_the_menu(tmp_path, monkeypatch):
     }
     plan = build_install_plan(profile, rom, "DC")
 
-    def fake_download(_plan, tmp_target, _cb=None):
+    def fake_download(_plan, tmp_target, _cb=None, _status=None):
         tmp_target.write_bytes(b"disc image")
 
     monkeypatch.setattr("rom_installer._download_rom", fake_download)

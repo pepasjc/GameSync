@@ -10,6 +10,7 @@ than the screen - measured at 0.72 ms against 8 ms for a full repaint.
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import pkgutil
@@ -23,6 +24,7 @@ from . import input as gsinput
 from . import sync as gssync
 from shared import mister_install as gsinstall
 from . import theme
+from .bitfont import BitmapFont
 from .fb import Framebuffer
 from .text import Font, TextRenderer
 
@@ -33,13 +35,19 @@ SAVES_ROOT = "/media/fat/saves"
 # The vendored shared/ modules are the single source of truth for folder names
 # and extensions, exactly as the desktop client uses them.
 from shared.mister import (  # noqa: E402
+    MISTER_CONFIG_DIR,
     MISTER_FOLDER_TO_SYSTEM,
     MISTER_GAMES_ROOTS,
-    MISTER_SYSTEM_FOLDER_CANDIDATES,
 )
 from shared.mister_scan import (  # noqa: E402
     installed_game_save_paths,
     list_installed_games,
+)
+from shared.ra_variants import (  # noqa: E402
+    VariantIndex,
+    game_ra_verified,
+    region_rank,
+    same_region,
 )
 from shared.systems import SAVE_EXTENSIONS  # noqa: E402
 
@@ -75,6 +83,39 @@ def _group_pack_kind(group) -> str:
     return str(first.get("bundle_kind") or "").lower()
 
 
+def _group_facts(group):
+    """``(installed key, detail text, RA badge)`` for one catalogue game.
+
+    Runs for every game in the catalogue, so it avoids the DiscGroup
+    properties for the single-disc case that nearly every game is.
+    """
+    rows = group.rows
+    if len(rows) == 1:
+        detail = _human_size(int(rows[0].get("size") or 0))
+    else:
+        detail = "%d discs  %s" % (len(rows), _human_size(group.size))
+    kind = _group_pack_kind(group)
+    if kind:
+        detail = "%s  %s" % (MSU_KIND_LABELS.get(kind, kind), detail)
+    return (_installed_key(group, kind=kind), detail, _group_ra_kind(group))
+
+
+def _installed_key(group, name_key=None, kind=None):
+    """What ``installed_ids`` holds for this game when it is on the card."""
+    if kind is None:
+        kind = _group_pack_kind(group)
+    system = group.system
+    if kind:
+        # A pack lives in the core folder its kind wants (an MSU-MD title
+        # is a MegaCD install), so look there.
+        layout = gsinstall.msu_pack_layout(kind, system)
+        if layout is not None:
+            system = layout[0]
+    if name_key is None:
+        name_key = _normalize(group.name)
+    return (system, name_key, bool(kind))
+
+
 def row_pack_kind(row) -> str:
     """``msu1`` / ``msu-md`` / ``mdplus`` for a catalog row that is a pack."""
     return _group_pack_kind(getattr(row, "ref", None))
@@ -100,6 +141,61 @@ MARQUEE_STEP = 2
 MARQUEE_INTERVAL = 0.04
 MARQUEE_START_HOLD = 1.2
 MARQUEE_END_HOLD = 1.5
+#: Largest installed file hashed to tell whether RA supports it: every
+#: cartridge fits; a disc image would take minutes on the MiSTer.
+RA_HASH_MAX_SIZE = 64 * 1024 * 1024
+#: ``path -> [size, mtime, md5]`` kept between runs: hashing the cartridges
+#: a fresh start has to judge costs ~5 s on the MiSTer.
+RA_HASH_CACHE_PATH = os.path.join(MISTER_CONFIG_DIR, "ra_hash_cache.json")
+
+
+#: Pending "replace with RA version" swaps, kept so a restart mid-download
+#: still deletes the old copy when the new one lands.
+REPLACEMENTS_PATH = os.path.join(MISTER_CONFIG_DIR, "replacements.json")
+
+
+def _load_replacements(path: str = REPLACEMENTS_PATH) -> list:
+    try:
+        with open(path, "r") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [job for job in data if isinstance(job, dict)
+            and job.get("targets") and job.get("old_path")]         if isinstance(data, list) else []
+
+
+def _save_replacements(jobs: list, path: str = REPLACEMENTS_PATH) -> None:
+    try:
+        if not jobs:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".part", "w") as handle:
+            json.dump(jobs, handle)
+        os.replace(path + ".part", path)
+    except OSError:
+        pass
+
+
+def _load_ra_hash_cache(path: str = RA_HASH_CACHE_PATH) -> dict:
+    try:
+        with open(path, "r") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_ra_hash_cache(cache: dict, path: str = RA_HASH_CACHE_PATH) -> None:
+    temp = path + ".part"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(temp, "w") as handle:
+            json.dump(cache, handle)
+        os.replace(temp, path)
+    except OSError:
+        pass        # an unwritable cache is a slower start, never a failure
 RA_BADGE_LABEL = "RA"
 #: A disc match is by name only, so it is flagged as a question rather
 #: than a promise - see shared/ra_titles.py.
@@ -150,6 +246,9 @@ class InstalledGame:
 class App:
     #: Catalog search text; empty means no filter (see set_search).
     search = ""
+    #: Catalog shows only games with a RetroAchievements set (see
+    #: toggle_ra_only).
+    ra_only = False
 
     def __init__(self, take_over_console: bool = True):
         self.fb = Framebuffer(take_over_console=take_over_console).open()
@@ -161,34 +260,16 @@ class App:
             # carries the overscan inset, and that changes the size of every
             # box the layout is about to be computed from.
             self.config = gsconfig.load_config()
+            load_name_cache()
             # A 240p display that has never been calibrated gets the CRT
             # default; what a monitor shows is the whole picture.
             self.overscan = self.config.overscan_for(
                 self.fb.phys_height <= theme.LOWRES_MAX_HEIGHT)
             self.fb.set_overscan(*self.overscan)
 
-            # A 15 kHz mode reports a framebuffer whose pixels are not square
-            # (640x240 for a 4:3 picture), so glyph width and horizontal
-            # padding both have to be corrected by the pixel aspect.
-            aspect = self.fb.pixel_aspect
-            self.metrics = theme.Metrics(self.fb.width, self.fb.height, aspect)
-            self.lowres = self.metrics.lowres
-            if self.lowres:
-                theme.apply_crt_palette()
             self.renderer = TextRenderer()
-
-            font_bytes = pkgutil.get_data("gamesync", "assets/font.ttf")
-            if not font_bytes:
-                raise RuntimeError("bundled font missing")
-
-            def make_font(size, bold=False):
-                return Font(font_bytes, size, bold=bold, pixel_aspect=aspect,
-                            mono=self.lowres)
-
-            self.font_title = make_font(self.metrics.font_title, bold=True)
-            self.font_row = make_font(self.metrics.font_row)
-            self.font_small = make_font(self.metrics.font_small)
-            self.font_chip = make_font(self.metrics.font_chip, bold=True)
+            self.metrics = None
+            self._relayout()
 
             self.input = gsinput.InputReader(buttons=self.config.buttons)
             self.client = (
@@ -216,6 +297,8 @@ class App:
             # exact file name; hand it the rows we already hold so that
             # never costs a fetch.
             self.engine.catalog_rows = self.catalog_cache.rows
+            self.engine.catalog_fingerprint = self.catalog_cache.fingerprint
+            self.engine.catalog_known = lambda: len(self.catalog_cache) > 0
             self.group_by_title = {}
             #: (system, normalized name) for every catalogue game with a
             #: published RA set, so the Saves and Installed tabs can badge
@@ -276,7 +359,20 @@ class App:
             self._data_version = 0
             self._rows_key = None
             self._rows_cache = []
-            self.load_data()
+            #: Per catalogue game, what load_data shows about it - see
+            #: _index_catalog(). Keyed by id(): DiscGroup has __slots__.
+            self._group_facts = {}
+            self._group_by_name = {}
+            self._ra_variants = None
+            #: RA-version swaps waiting for their download to land - see
+            #: do_replace_with_variant / finish_replacements.
+            self._replacements = _load_replacements()
+            self._catalog_rows = []
+            self._catalog_keys = []
+            self._installed_scanned = False
+            # Rows for the first paint only. The games folders are walked
+            # once, by initial_load: walking them here as well cost ~2 s.
+            self.load_data(rescan=False)
         except Exception:
             self.close()
             raise
@@ -308,9 +404,6 @@ class App:
 
         if rescan:
             self.scan_installed()
-        installed = [Row(item.system, item.name, item.where, "installed",
-                         ra=self.has_achievements(item.system, item.name))
-                     for item in self.installed_entries]
         # Keyed with the pack flag: the name key folds "(MSU1)" away so a
         # pack and its plain ROM share a save, but they are not the same
         # install - ActRaiser on the card must not tick ActRaiser (MSU1).
@@ -319,24 +412,24 @@ class App:
             for item in self.installed_entries
         }
         self.installed_ids = installed_ids
-        catalog = []
-        ra_games = {}
-        for group in self.catalog_groups:
-            state = ("installed" if self.game_installed(group)
-                     else "not installed")
-            detail = _human_size(group.size)
-            if group.disc_count > 1:
-                detail = "%d discs  %s" % (group.disc_count, detail)
-            kind = str(group.rows[0].get("bundle_kind") or "").lower() \
-                if group.rows and group.rows[0].get("is_bundle") else ""
-            if kind:
-                detail = "%s  %s" % (MSU_KIND_LABELS.get(kind, kind), detail)
-            has_ra = _group_ra_kind(group)
-            if has_ra:
-                ra_games[(group.system, _normalize(group.name))] = has_ra
-            catalog.append(Row(group.system, group.name, detail, state,
-                               ref=group, ra=has_ra))
-        self.ra_games = ra_games
+        if (getattr(self, "_indexed_groups", None) is not self.catalog_groups
+                or len(self._catalog_rows) != len(self.catalog_groups)):
+            self._index_catalog()
+        installed = []
+        for item in self.installed_entries:
+            detail = item.where
+            if self.ra_variants(item):
+                detail += "  RA version available"
+            installed.append(Row(item.system, item.name, detail, "installed",
+                                 ref=item,
+                                 ra=self.has_achievements(item.system,
+                                                          item.name)))
+        # The rows are built once per catalogue; a refresh only has to say
+        # which of them are on the card now.
+        for row, key in zip(self._catalog_rows, self._catalog_keys):
+            row.status = ("installed" if key in installed_ids
+                          else "not installed")
+        catalog = list(self._catalog_rows)
 
         queued = [
             Row(item.system, item.name,
@@ -359,6 +452,10 @@ class App:
                     "%g%% / %g%% margin%s"
                     % (self.overscan[0], self.overscan[1],
                        "" if self.config.overscan_is_set else " (auto)"), ""),
+                Row("", "UI style",
+                    self.config.ui_style if self.config.ui_style != "auto"
+                    else "auto (%s)" % ("dense" if self.metrics.dense
+                                        else "classic"), ""),
                 Row("", "Remap buttons",
                     "%d bound" % len(self.config.buttons)
                     if self.config.buttons else "defaults", ""),
@@ -373,11 +470,12 @@ class App:
             ],
         }
         self.tab_systems = {
-            tab: (catalog_systems(rows) if tab == 1
+            tab: (catalog_systems(self._catalog_filter_rows(rows)) if tab == 1
                   else ["All"] + sorted({row.system for row in rows if row.system}))
             for tab, rows in self.all_rows.items()
         }
         self._resync_system_filter()
+        self.save_ra_hash_cache()
         self._data_version += 1
         self._rows_key = None
 
@@ -386,6 +484,7 @@ class App:
         # Kept as objects alongside the rows so delete and move know the real
         # path, whether it is a folder, and which storage it currently sits on.
         self.installed_entries = []
+        self._installed_scanned = True
         for root in GAMES_ROOTS:
             for folder in sorted(_listdir(root)):
                 path = os.path.join(root, folder)
@@ -442,7 +541,8 @@ class App:
         is the difference between instant and unusable.
         """
         key = (self.tab, self.system_filter, self._data_version,
-               self.search if self.tab == 1 else "")
+               self.search if self.tab == 1 else "",
+               self.ra_only and self.tab == 1)
         if self._rows_key == key:
             return self._rows_cache
         rows = self.all_rows.get(self.tab, [])
@@ -453,6 +553,8 @@ class App:
                     if row.system == packs_of and row_pack_kind(row)]
         elif wanted != "All":
             rows = [row for row in rows if row.system == wanted]
+        if self.tab == 1 and self.ra_only:
+            rows = [row for row in rows if row.ra]
         if self.tab == 1 and self.search:
             rows = _search_rows(rows, self.search)
         self._rows_key = key
@@ -498,24 +600,89 @@ class App:
             else:
                 self.toast_until = None
 
+    def _scope_label(self) -> str:
+        scope = self.current_system
+        if self.tab == 1 and self.ra_only:
+            scope += "  RA only"
+        if self.tab == 1 and self.search:
+            return '%s  "%s"  -  %d items' % (scope, self.search,
+                                               len(self.rows()))
+        return "%s  -  %d items" % (scope, len(self.rows()))
+
+    def _draw_dense_title_line(self) -> None:
+        """Dense header, first line: the title, then the tabs beside it.
+
+        The tab bar folds into the title line rather than taking a band of
+        its own - that band is two list rows on a 240-line screen.
+        """
+        metrics = self.metrics
+        line = metrics.line
+        self.fb.fill_rect(0, 0, metrics.width, 10 * line, theme.HEADER)
+        y = line
+        x = metrics.pad
+        x += self.text(self.font_title, x, y, "GameSync", theme.TITLE,
+                       theme.HEADER) + metrics.cell_w * 2
+        half = metrics.cell_w // 2
+        for index, name in enumerate(TABS):
+            if name == "Downloads":
+                name = self._downloads_tab_label()
+            width = self.font_row.measure(name)
+            if x + width > metrics.width:
+                break
+            if index == self.tab:
+                self.fb.fill_rect(x - half, 0, width + half * 2, 10 * line,
+                                  theme.ROW_SELECTED)
+                self.text(self.font_row, x, y, name, theme.TEXT_STRONG,
+                          theme.ROW_SELECTED)
+            else:
+                self.text(self.font_row, x, y, name, theme.TEXT_DIM,
+                          theme.HEADER)
+            x += width + metrics.cell_w * 2
+
+    def _draw_dense_header(self) -> None:
+        metrics = self.metrics
+        line = metrics.line
+        self.fb.fill_rect(0, 0, metrics.width, metrics.header_h, theme.HEADER)
+        self._draw_dense_title_line()
+        y = 11 * line
+        stamp = "%s  %.0f ms" % (self.last_action or "-", self.last_frame_ms)
+        stamp_w = self.font_small.measure(stamp)
+        label_w = self.text(self.font_small, metrics.pad, y,
+                            self._scope_label(), theme.TEXT, theme.HEADER,
+                            max_width=metrics.width - metrics.pad * 2)
+        # Live input feedback, as on the classic footer: proof the pad is
+        # read. Only where it does not crowd the scope line.
+        if label_w + stamp_w + metrics.cell_w * 4 <= metrics.width - metrics.pad * 2:
+            self.text(self.font_small, metrics.width - metrics.pad - stamp_w,
+                      y, stamp, theme.TEXT_DIM, theme.HEADER)
+        self.fb.fill_rect(0, 21 * line, metrics.width, line, theme.DIVIDER)
+
     def draw_header(self) -> None:
         metrics = self.metrics
+        if metrics.dense:
+            self._draw_dense_header()
+            return
         self.fb.fill_rect(0, 0, metrics.width, metrics.header_h, theme.HEADER)
-        self.fb.fill_rect(0, metrics.header_h - 2, metrics.width, 2,
-                          theme.DIVIDER)
+        # The rule under the header: the logo's gradient, in flat steps.
+        steps = theme.brand_steps()
+        for index, colour in enumerate(steps):
+            left = metrics.width * index // len(steps)
+            right = metrics.width * (index + 1) // len(steps)
+            self.fb.fill_rect(left, metrics.header_h - 2, right - left, 2,
+                              colour)
 
+        # Two-tone wordmark, as in the logo.
         baseline = (metrics.header_h - self.font_title.line_height) // 2
-        used = self.text(self.font_title, metrics.pad, baseline, "GameSync",
+        used = self.text(self.font_title, metrics.pad, baseline, "Game",
                          theme.TEXT_STRONG, theme.HEADER)
+        used += self.text(self.font_title, metrics.pad + used, baseline,
+                          "Sync", theme.ACCENT, theme.HEADER)
         self.text(self.font_small, metrics.pad + used + 10,
                   baseline + self.font_title.line_height
                   - self.font_small.line_height - 2,
-                  "MiSTer", theme.ACCENT, theme.HEADER)
+                  "MiSTer", theme.TEXT_DIM, theme.HEADER)
 
-        label = "%s  -  %d items" % (self.current_system, len(self.rows()))
-        if self.tab == 1 and self.search:
-            label = '%s  "%s"  -  %d items' % (self.current_system,
-                                                self.search, len(self.rows()))
+        label = self._scope_label()
         width = self.font_small.measure(label)
         self.text(self.font_small, metrics.width - metrics.pad - width,
                   (metrics.header_h - self.font_small.line_height) // 2,
@@ -523,6 +690,9 @@ class App:
 
     def draw_tabs(self) -> None:
         metrics = self.metrics
+        if metrics.dense:
+            self._draw_dense_title_line()
+            return
         top = metrics.header_h
         self.fb.fill_rect(0, top, metrics.width, metrics.tab_h, theme.TAB_BAR)
 
@@ -592,6 +762,10 @@ class App:
             if self.search:
                 return ('Nothing matches "%s" - %s clears the search'
                         % (self.search, self.input.label(gsinput.SEARCH)))
+            if self.ra_only:
+                return ("No RetroAchievements games%s - %s shows all"
+                        % ((" for " + scope) if scope else "",
+                           self.input.label(gsinput.SYNC)))
             return ("No %s ROMs on the server" % scope) if scope else                 "The server has no ROMs this MiSTer can run"
         if self.tab == 0:
             return ("No %s saves on this MiSTer" % scope) if scope else                 "No saves found in /media/fat/saves"
@@ -613,7 +787,7 @@ class App:
                       else (theme.ROW if index % 2 == 0 else theme.ROW_ALT))
 
         self.fb.fill_rect(0, y, metrics.width, metrics.row_h, background)
-        if selected:
+        if selected and not metrics.dense:
             self.fb.fill_rect(0, y, 4, metrics.row_h, theme.ACCENT)
 
         x = metrics.pad
@@ -621,7 +795,12 @@ class App:
             chip_y = y + (metrics.row_h - metrics.chip_h) // 2
             self.fb.fill_rect(x, chip_y, metrics.chip_w, metrics.chip_h,
                               theme.system_color(row.system))
-            label = self.font_chip.ellipsize(row.system, metrics.chip_w - 6)
+            if metrics.dense:
+                # Clipped, not ellipsized: "ATARIX" says more than "ATA...".
+                label = row.system[:metrics.chip_w // metrics.cell_w - 1]
+            else:
+                label = self.font_chip.ellipsize(row.system,
+                                                 metrics.chip_w - 6)
             label_w = self.font_chip.measure(label)
             self.text(self.font_chip,
                       x + (metrics.chip_w - label_w) // 2,
@@ -787,9 +966,13 @@ class App:
         metrics = self.metrics
         top = metrics.height - metrics.footer_h
         self.fb.fill_rect(0, top, metrics.width, metrics.footer_h, theme.FOOTER)
-        self.fb.fill_rect(0, top, metrics.width, 1, theme.DIVIDER)
-
-        y = top + (metrics.footer_h - self.font_small.line_height) // 2
+        if metrics.dense:
+            self.fb.fill_rect(0, top, metrics.width, metrics.line,
+                              theme.DIVIDER)
+            y = top + 3 * metrics.line
+        else:
+            self.fb.fill_rect(0, top, metrics.width, 1, theme.DIVIDER)
+            y = top + (metrics.footer_h - self.font_small.line_height) // 2
         # Hints name actions, not buttons: the label comes from whatever is
         # actually bound, so a cabinet with six buttons and no L2 is told the
         # truth rather than being told to press something it does not have.
@@ -803,12 +986,18 @@ class App:
         alt = self.input.label(gsinput.ALT)
 
         if self.tab == 1:
-            hints = [(primary, "Install"), (back, "Exit"),
-                     (alt, "Search"), (systems, "System"), (tabs, "Tab")]
+            # RA ahead of Exit: 240p keeps three hints, and Back is guessable.
+            hints = [(primary, "Install"),
+                     (sync, "All games" if self.ra_only else "RA only"),
+                     (alt, "Search"), (back, "Exit"),
+                     (systems, "System"), (tabs, "Tab")]
             if self.search:
-                hints.insert(4, (self.input.label(gsinput.SEARCH), "Clear"))
+                hints.insert(5, (self.input.label(gsinput.SEARCH), "Clear"))
         elif self.tab == 2:
-            hints = [(primary, "Move SD/USB"), (back, "Exit"), (sync, "Delete"),
+            item = self.selected_install()
+            label = ("Options" if item is not None and self.ra_variants(item)
+                     else "Move SD/USB")
+            hints = [(primary, label), (back, "Exit"), (sync, "Delete"),
                      (alt, "Refresh"), (systems, "System"), (tabs, "Tab")]
         elif self.tab == 3:
             rows = self.rows()
@@ -833,18 +1022,45 @@ class App:
             hints = hints[:3]
             if not any(key == tabs for key, _label in hints):
                 hints.append((tabs, "Tab"))
+
+        position = ""
+        if metrics.dense:
+            # The list position, where the stamp sits on the classic footer:
+            # with twice the rows a page, "how far down am I" is the question.
+            total = len(self.rows())
+            if total:
+                position = "%d/%d" % (min(self.selected + 1, total), total)
+            gap = metrics.cell_w * 2
+            room = (metrics.width - metrics.pad * 2
+                    - self.font_small.measure(position) - gap)
+
+            def span(items):
+                return sum(self.font_small.measure("%s %s" % item) + gap
+                           for item in items) - gap
+
+            # Drop from the least guessable end, but keep Tab: nothing else
+            # reveals that the other screens exist.
+            while len(hints) > 1 and span(hints) > room:
+                drop = -2 if hints[-1][0] == tabs else -1
+                del hints[drop]
         x = metrics.pad
         for key, label in hints:
             width = self.text(self.font_small, x, y, key, theme.ACCENT,
                               theme.FOOTER)
-            x += width + 6
+            x += width + (metrics.cell_w if metrics.dense else 6)
             width = self.text(self.font_small, x, y, label, theme.TEXT_DIM,
                               theme.FOOTER)
-            x += width + int(metrics.pad * 0.9)
+            x += width + (metrics.cell_w * 2 if metrics.dense
+                          else int(metrics.pad * 0.9))
 
+        if position:
+            width = self.font_small.measure(position)
+            self.text(self.font_small, metrics.width - metrics.pad - width, y,
+                      position, theme.TEXT, theme.FOOTER)
         # Live input feedback: proves on-screen that the pad is being read.
-        # Dropped at 240p, where the width it costs is worth more than it is.
-        if not metrics.compact:
+        # Dropped at 240p, where the width it costs is worth more than it is;
+        # the dense layout carries it in the header instead.
+        elif not metrics.compact and not metrics.dense:
             stamp = "%s   %.1f ms" % (self.last_action or "-",
                                       self.last_frame_ms)
             width = self.font_small.measure(stamp)
@@ -978,7 +1194,11 @@ class App:
         elif action == gsinput.PREV_SYSTEM:
             self.set_system(-1)
         elif action == gsinput.SYNC:
-            if self.tab in (1, 3):
+            if self.tab == 1:
+                # Installing from the catalogue starts the queue by itself,
+                # so this button was spare here; Downloads keeps Start.
+                self.toggle_ra_only()
+            elif self.tab == 3:
                 self.do_run_queue()
             elif self.tab == 2:
                 self.do_delete_installed()
@@ -991,7 +1211,7 @@ class App:
             if self.tab == 1:
                 self.do_install_selected()
             elif self.tab == 2:
-                self.do_move_installed()
+                self.do_installed_action()
             elif self.tab == 3:
                 self.do_download_action()
             elif self.tab == 4:
@@ -1116,6 +1336,7 @@ class App:
             if self.toast_until is not None and time.time() > self.toast_until:
                 self.draw_all()
             self.service_downloads()
+            self.service_ra_hashes()
             self.tick_marquee()
             if self.running and self.input.layout != self.shown_layout:
                 # Someone picked up a different pad: every hint on screen
@@ -1131,6 +1352,7 @@ class App:
                     break
         self.worker.stop()
         self.save_ui_state()
+        save_name_cache()
 
     def service_downloads(self) -> None:
         """Reflect the background downloads on screen.
@@ -1149,6 +1371,8 @@ class App:
             if item.status == gsdownloads.DONE:
                 self._note_installed(item)
             self._landed.append(item)
+        if self._landed:
+            self.finish_replacements()
 
         if self._landed and (not self.worker.running
                              or now - self._landed_painted >= 1.5):
@@ -1271,6 +1495,11 @@ class App:
         height = self.font_row.line_height + int(metrics.pad * 0.7)
         top = metrics.list_top
         background = colour or theme.HEADER
+        if metrics.dense:
+            # The dense header is the page colour, so a default toast would
+            # be invisible text floating over the list.
+            height = metrics.row_h + 2 * metrics.line
+            background = colour or theme.DIVIDER
         self.fb.fill_rect(0, top, metrics.width, height, background)
         self.text(self.font_row, metrics.pad,
                   top + (height - self.font_row.line_height) // 2,
@@ -1298,40 +1527,70 @@ class App:
 
     def initial_load(self) -> None:
         """Scan on startup, and check the server if one is configured."""
+        # The server first, and briefly: the scan resolves some names through
+        # it, and against a server that accepts connections but never answers
+        # every one of those lookups waited out a full timeout. Knowing it is
+        # down up front lets the scan run from cache instead.
+        server_error = None
+        if self.client is not None:
+            self.toast("Contacting %s..." % self.config.server_url)
+            try:
+                self.client.status(timeout=STATUS_TIMEOUT)
+            except Exception as exc:
+                server_error = exc
+            self.engine.offline = server_error is not None
+
         self.toast("Scanning saves...")
         try:
             self.engine.scan(progress=lambda text: self.toast(text))
         except Exception as exc:
             self.notice("Scan failed: %s" % exc, theme.DANGER)
 
-        if self.client is not None:
+        if self.client is None:
+            self.server_status = "no server configured"
+        elif server_error is not None:
+            self.server_status = str(server_error)[:60]
+            self.notice("Server unreachable: %s" % server_error, theme.DANGER)
+        else:
             try:
-                self.toast("Contacting %s..." % self.config.server_url)
-                self.client.status()
-                self.server_status = "connected"
                 self.engine.fetch_plan(progress=lambda text: self.toast(text))
+                self.server_status = "connected"
             except Exception as exc:
                 self.server_status = str(exc)[:60]
                 self.notice("Server unreachable: %s" % exc, theme.DANGER)
-        else:
-            self.server_status = "no server configured"
 
         self.load_data()
         self.draw_all()
+        # A swap whose download landed just before the last exit.
+        self.finish_replacements()
         if self.client is not None and self.server_status == "connected":
             # Cheap now that it is cached by difference, and it is what lets
             # the Saves tab say which games are not installed.
             self.load_catalog(quiet=True)
+        elif len(self.catalog_cache):
+            # Offline: last run's catalogue beats an empty tab, and it still
+            # knows which saves have their game installed.
+            self._install_catalog(self.catalog_cache.all_rows(), quiet=True)
 
     def do_rescan(self) -> None:
         if self.tab != 0:
             return
-        # An explicit rescan is also how you say "the server changed".
-        self.engine.refresh_server_data()
+        online = False
+        if self.client is not None:
+            try:
+                self.client.status(timeout=STATUS_TIMEOUT)
+                online = True
+            except Exception as exc:
+                self.notice("Server unreachable: %s" % exc, theme.DANGER)
+            self.engine.offline = not online
+        if online:
+            # An explicit rescan is also how you say "the server changed".
+            # Not when it is down: the cached lists are all a scan has then.
+            self.engine.refresh_server_data()
         self.toast("Scanning saves...")
         try:
             self.engine.scan(progress=lambda text: self.toast(text))
-            if self.client is not None:
+            if online:
                 self.engine.fetch_plan(progress=lambda text: self.toast(text))
         except Exception as exc:
             self.notice("Scan failed: %s" % exc, theme.DANGER)
@@ -1404,7 +1663,7 @@ class App:
     CATALOG_FIELDS = ("rom_id", "system", "name", "filename", "size",
                       "disc_index", "disc_total", "primary_rom_id",
                       "title_id", "is_bundle", "bundle_kind",
-                      "ra_achievements", "ra_match")
+                      "ra_achievements", "ra_match", "ra_game_id", "ra_dump")
 
     def load_catalog(self, quiet: bool = False, force: bool = False) -> None:
         """The server's ROM list for the systems a MiSTer can run.
@@ -1424,7 +1683,7 @@ class App:
             return
         if not quiet:
             self.toast("Loading catalog...")
-        runnable = sorted(MISTER_SYSTEM_FOLDER_CANDIDATES)
+        runnable = sorted(gsinstall.runnable_systems())
         cache = self.catalog_cache
 
         if force:
@@ -1489,7 +1748,7 @@ class App:
     def _install_catalog(self, roms, quiet: bool = False) -> None:
         """Turn catalogue rows into what the tabs show."""
         # Only offer what this device could actually run.
-        runnable = set(MISTER_SYSTEM_FOLDER_CANDIDATES)
+        runnable = gsinstall.runnable_systems()
         self.catalog = sorted(
             (rom for rom in roms
              if str(rom.get("system") or "").upper() in runnable),
@@ -1513,7 +1772,11 @@ class App:
                         hold=1.5)
             self.selected = 0
             self.scroll = 0
-        self.load_data()
+        self._index_catalog()
+        save_name_cache()
+        # A new catalogue changes nothing on the card: reuse the last walk
+        # of the games folders unless there has not been one yet.
+        self.load_data(rescan=not self._installed_scanned)
         self.restore_catalog_position()
         self.draw_all()
 
@@ -1527,23 +1790,147 @@ class App:
         group = self.group_by_title.get(str(entry.title_id or "").upper())
         if group is not None:
             return group
-        wanted = _normalize(entry.name)
-        for candidate in self.catalog_groups:
-            if candidate.system == entry.system \
-                    and _normalize(candidate.name) == wanted:
-                return candidate
-        return None
+        if getattr(self, "_indexed_groups", None) is not self.catalog_groups:
+            self._index_catalog()
+        return self._group_by_name.get((entry.system, _normalize(entry.name)))
 
     def game_installed(self, group) -> bool:
-        kind = _group_pack_kind(group)
-        system = group.system
-        if kind:
-            # A pack lives in the core folder its kind wants (an MSU-MD
-            # title is a MegaCD install), so look there.
-            layout = gsinstall.msu_pack_layout(kind, system)
-            if layout is not None:
-                system = layout[0]
-        return (system, _normalize(group.name), bool(kind)) in self.installed_ids
+        facts = getattr(self, "_group_facts", {}).get(id(group))
+        key = facts[0] if facts is not None else _installed_key(group)
+        return key in self.installed_ids
+
+    def _index_catalog(self) -> None:
+        """Work out once what every refresh would otherwise redo per game.
+
+        load_data runs after every download, move and refresh, and with a
+        full catalogue each of those recomputed a normalised name, a size and
+        a badge for fifteen thousand games. None of it changes until the
+        catalogue does.
+        """
+        facts = {}
+        by_name = {}
+        ra_games = {}
+        rows = []
+        keys = []
+        for group in self.catalog_groups:
+            fact = _group_facts(group)
+            installed_key, detail, has_ra = fact
+            name_key = installed_key[1]
+            if has_ra:
+                ra_games[(group.system, name_key)] = has_ra
+            by_name.setdefault((group.system, name_key), group)
+            facts[id(group)] = fact
+            rows.append(Row(group.system, group.name, detail,
+                            "not installed", ref=group, ra=has_ra))
+            keys.append(installed_key)
+        self._catalog_rows = rows
+        self._catalog_keys = keys
+        self._group_facts = facts
+        self._group_by_name = by_name
+        self._ra_variants = VariantIndex(self.catalog_groups, _normalize,
+                                         _group_pack_kind)
+        self._indexed_groups = self.catalog_groups
+        self.ra_games = ra_games
+
+    def ra_variants(self, item, wait: bool = False) -> list:
+        """Catalogue versions of an installed game RA verifiably supports,
+        when the installed one is not among them. Best first.
+        See :class:`shared.ra_variants.VariantIndex`."""
+        index = getattr(self, "_ra_variants", None)
+        if index is None:
+            return []
+        return index.variants(item.system, item.name, is_pack=item.is_pack,
+                              installed=self.game_installed,
+                              content_hash=lambda: self.installed_ra_hash(item, wait))
+
+    def installed_ra_hash(self, item, wait: bool = False):
+        """RA's hash of an installed game, or None.
+
+        What a file *is*, when its name cannot say: a patch with an extra
+        "[Splash screen removed]" is in no catalogue, and a translation
+        installed under the DAT's plain title looks like the original.
+        A cartridge is hashed whole; a CD game by its first CHD, of which
+        RA only reads the boot header or executable.
+
+        Only asked for when there is a version to offer, and remembered on
+        disk by size and mtime. Reading a disc still takes seconds on the
+        MiSTer, so unless ``wait`` is set an unknown file is hashed on a
+        background thread and None returned meanwhile; the Installed rows
+        are rebuilt when it is done (service_ra_hashes).
+        """
+        job = _ra_hash_job(item)
+        if job is None:
+            return None
+        path, compute = job
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        if not item.is_folder and stat.st_size > RA_HASH_MAX_SIZE:
+            return None
+        stamp = [stat.st_size, int(stat.st_mtime)]
+        with _RA_HASH_LOCK:
+            cache = self.__dict__.get("_ra_hash_cache")
+            if cache is None:
+                cache = self._ra_hash_cache = _load_ra_hash_cache()
+            known = cache.get(path)
+        if known is not None and known[:2] == stamp:
+            return known[2]
+        if not wait:
+            self._ra_hash_background(path, stamp, compute)
+            return None
+        md5 = _safe_hash(compute)
+        with _RA_HASH_LOCK:
+            cache[path] = stamp + [md5]
+            self._ra_hash_dirty = True
+        return md5
+
+    def _ra_hash_background(self, path, stamp, compute) -> None:
+        import threading
+
+        pending = self.__dict__.setdefault("_ra_hash_pending", {})
+        if path in pending:
+            return
+        pending[path] = (stamp, compute)
+        if getattr(self, "_ra_hash_thread", None) is not None                 and self._ra_hash_thread.is_alive():
+            return
+
+        def work():
+            while True:
+                with _RA_HASH_LOCK:
+                    if not pending:
+                        self._ra_hash_thread = None
+                        return
+                    key = next(iter(pending))
+                    job_stamp, job = pending[key]
+                md5 = _safe_hash(job)
+                with _RA_HASH_LOCK:
+                    self._ra_hash_cache[key] = job_stamp + [md5]
+                    self._ra_hash_dirty = True
+                    self._ra_hash_landed = True
+                    pending.pop(key, None)
+
+        self._ra_hash_thread = threading.Thread(target=work, daemon=True)
+        self._ra_hash_thread.start()
+
+    def service_ra_hashes(self) -> None:
+        """Rebuild the Installed rows once background hashes have landed."""
+        if not getattr(self, "_ra_hash_landed", False):
+            return
+        if getattr(self, "_ra_hash_pending", None) and                 time.time() - getattr(self, "_ra_hash_painted", 0) < 2.0:
+            return          # batch a run of discs into one repaint
+        self._ra_hash_landed = False
+        self._ra_hash_painted = time.time()
+        self.load_data(rescan=False)
+        if self.tab == 2:
+            self.draw_all()
+
+    def save_ra_hash_cache(self) -> None:
+        if getattr(self, "_ra_hash_dirty", False):
+            with _RA_HASH_LOCK:
+                snapshot = dict(self._ra_hash_cache)
+                self._ra_hash_dirty = False
+            _save_ra_hash_cache(snapshot)
 
     def queue_group(self, group):
         """Queue every disc of a game and start downloading.
@@ -1711,6 +2098,21 @@ class App:
         if row.name == "Remap buttons":
             self.remap_buttons()
             return
+        if row.name == "UI style":
+            order = list(gsconfig.UI_STYLES)
+            current = self.config.ui_style
+            index = order.index(current) if current in order else 0
+            self.config.ui_style = order[(index + 1) % len(order)]
+            try:
+                gsconfig.save_config(self.config)
+            except OSError as exc:
+                self.notice("Could not save config: %s" % exc, theme.DANGER,
+                            hold=2.0)
+            self._relayout()
+            self._clamp_cursor()
+            self.load_data(rescan=False)
+            self.draw_all()
+            return
         if row.name == "Refresh catalog":
             if not self.require_client():
                 return
@@ -1756,22 +2158,43 @@ class App:
         arithmetic. On a monitor they scale with height and do have to be
         rebuilt, and that is the slow path worth avoiding per keypress.
         """
+        # A 15 kHz mode reports a framebuffer whose pixels are not square
+        # (640x240 for a 4:3 picture), so glyph width and horizontal
+        # padding both have to be corrected by the pixel aspect.
         aspect = self.fb.pixel_aspect
         old = self.metrics
-        self.metrics = theme.Metrics(self.fb.width, self.fb.height, aspect)
+        dense = theme.wants_dense(self.config.ui_style, self.fb.phys_height)
+        self.metrics = theme.Metrics(
+            self.fb.width, self.fb.height, aspect, dense=dense,
+            scale=theme.dense_scale(self.fb.phys_width, self.fb.phys_height))
+        self.lowres = self.metrics.lowres
+        theme.use_palette("dense" if dense
+                          else ("crt" if self.lowres else "desktop"))
         sizes = ("font_title", "font_row", "font_small", "font_chip")
-        if any(getattr(old, name) != getattr(self.metrics, name)
-               for name in sizes):
-            font_bytes = pkgutil.get_data("gamesync", "assets/font.ttf")
+        if old is None or any(getattr(old, name) != getattr(self.metrics, name)
+                              for name in sizes):
+            if dense:
+                sx, sy = self.metrics.scale
+                self.font_title = BitmapFont(sx, sy, bold=True)
+                self.font_row = self.font_small = self.font_chip = \
+                    BitmapFont(sx, sy)
+            else:
+                font_bytes = pkgutil.get_data("gamesync", "assets/font.ttf")
+                if not font_bytes:
+                    raise RuntimeError("bundled font missing")
 
-            def make_font(size, bold=False):
-                return Font(font_bytes, size, bold=bold, pixel_aspect=aspect,
-                            mono=self.lowres)
+                def make_font(size, bold=False):
+                    return Font(font_bytes, size, bold=bold,
+                                pixel_aspect=aspect, mono=self.lowres)
 
-            self.font_title = make_font(self.metrics.font_title, bold=True)
-            self.font_row = make_font(self.metrics.font_row)
-            self.font_small = make_font(self.metrics.font_small)
-            self.font_chip = make_font(self.metrics.font_chip, bold=True)
+                self.font_title = make_font(self.metrics.font_title, bold=True)
+                self.font_row = make_font(self.metrics.font_row)
+                self.font_small = make_font(self.metrics.font_small)
+                self.font_chip = make_font(self.metrics.font_chip, bold=True)
+            # The text cache is keyed by id(font); a replaced font's id can
+            # be reused by its successor and serve the old glyphs.
+            self.renderer.clear()
+            self._ra_badge_w = None
         self._rows_key = None
 
     def adjust_screen(self) -> None:
@@ -1953,6 +2376,8 @@ class App:
         if not rows or self.selected >= len(rows):
             return None
         row = rows[self.selected]
+        if isinstance(row.ref, InstalledGame):
+            return row.ref
         return next((item for item in self.installed_entries
                      if item.name == row.name and item.system == row.system
                      and item.where == row.detail), None)
@@ -1985,7 +2410,10 @@ class App:
         # can delete other games' progress. Say so before offering the choice.
         own_lost, others_lost = self.engine.ps1_saves_at_risk(entry)
 
-        width = int(metrics.width * 0.78)
+        # A fixed-pitch font has no narrow letters to fall back on, so the
+        # dense layout gives the box the whole width it can.
+        width = (metrics.width - metrics.pad * 2 if metrics.dense
+                 else int(metrics.width * 0.78))
         # Sized to its content rather than a guessed number of rows.
         height = (metrics.pad
                   + self.font_row.line_height + 4
@@ -2051,9 +2479,11 @@ class App:
                       theme.TEXT_DIM, theme.HEADER, max_width=width - pad * 2)
 
         y += self.font_small.line_height + 10
+        gap = "  " if metrics.dense else "    "
         self.text(self.font_small, left + pad, y,
-                  "%s = keep mine (upload)    %s = take the server's (download)"
-                  "    %s = decide later"
+                  ("%s = keep mine (upload)" + gap
+                   + "%s = take the server's (download)" + gap
+                   + "%s = decide later")
                   % (self.input.label(gsinput.SYNC),
                      self.input.label(gsinput.PRIMARY),
                      self.input.label(gsinput.BACK)),
@@ -2108,6 +2538,30 @@ class App:
             self.draw_all()
             return
         self.set_search(text)
+
+    def _catalog_filter_rows(self, rows):
+        """The catalogue rows the system filter may offer stops for."""
+        return [row for row in rows if row.ra] if self.ra_only else rows
+
+    def toggle_ra_only(self) -> None:
+        """Square on Catalog: only games with a RetroAchievements set, or all.
+
+        "RA?" rows (a set exists for a game of that name, but the disc could
+        not be hashed) count too - hiding them would hide every disc game.
+        """
+        self.ra_only = not self.ra_only
+        # The L1/R1 stops follow, so no system comes up empty while it is on.
+        self.tab_systems[1] = catalog_systems(
+            self._catalog_filter_rows(self.all_rows.get(1, [])))
+        self._resync_system_filter()
+        self.selected = self.scroll = 0
+        self._rows_key = None
+        self.draw_all()
+        if self.ra_only:
+            count = len(self.rows())
+            self.toast("RetroAchievements games only: %d" % count, hold=1.2)
+        else:
+            self.toast("Showing all games", hold=1.0)
 
     def set_search(self, text: str) -> None:
         self.search = " ".join(text.split())
@@ -2426,6 +2880,149 @@ class App:
         self.load_data()
         self.draw_all()
 
+    def do_installed_action(self) -> None:
+        """A on Installed: move, or - when RA supports another version of
+        the game and not this one - offer to swap it for that version."""
+        item = self.selected_install()
+        if item is None:
+            return
+        # A press is a question that deserves the real answer: when the
+        # background hash has not reached this game yet, read it now.
+        if item.is_folder:
+            self.toast("Checking %s..." % item.name)
+        variants = self.ra_variants(item, wait=True)
+        if not variants:
+            self.do_move_installed()
+            return
+        options = ["Replace with RA version: %s" % group.name
+                   for group in variants[:3]]
+        options.append("Move to %s" % item.target.upper())
+        choice = self.choose(
+            item.name, options,
+            detail=["RetroAchievements does not recognise this version."],
+            title="RetroAchievements")
+        if choice is None:
+            self.draw_all()
+        elif choice == len(options) - 1:
+            self.do_move_installed()
+        else:
+            self.do_replace_with_variant(item, variants[choice])
+
+    def do_replace_with_variant(self, item, group) -> None:
+        """Queue ``group`` where ``item`` is; ``item`` goes once it has landed.
+
+        In that order, so a failed download never leaves the player with
+        neither version. Returns at once: the download runs in the
+        background like any catalogue install, and finish_replacements()
+        does the rest. The swap is kept on disk, so a restart mid-download
+        still finishes it. The core names a save after the game, so the save
+        is renamed to follow it - but only within one region: a save from
+        another region's release can load as corrupt, so that one stays
+        under the old name.
+        """
+        if not self.require_client():
+            return
+        if any(job["old_path"] == item.path for job in self._replacements):
+            self.toast("Already replacing %s" % item.name, hold=1.2)
+            return
+        what = "folder" if item.is_folder else "file"
+        saves = installed_game_save_paths(self.engine.provider, item.system,
+                                          item.name)
+        move_save = bool(saves) and same_region(item.name, group.name)
+        detail = ["Installs %s on %s (%s)" % (group.name, item.where,
+                                               _human_size(group.size)),
+                  "then deletes the %s %s" % (what, item.path)]
+        if move_save:
+            detail.append("Its save moves to the new version (same region).")
+        elif saves:
+            detail.append("Its save stays under the old name "
+                          "(another region may not read it).")
+        if not self.confirm("Replace %s?" % item.name, detail,
+                            title="Replace with RA version"):
+            self.draw_all()
+            return
+
+        # Beside the copy it replaces, whatever the ROM target says.
+        previous_target = self.queue.rom_target
+        self.queue.rom_target = "usb" if item.where == "USB" else "sd"
+        try:
+            items = self.queue_group(group)
+        finally:
+            self.queue.rom_target = previous_target
+        if not items:
+            return          # queue_group already said why
+        # The rest happens when the download lands (service_downloads), so
+        # the list stays live meanwhile - exactly like a catalogue install.
+        self._replacements.append({
+            "targets": [queued.target for queued in items],
+            "old_path": item.path,
+            "old_name": item.name,
+            "new_name": group.name,
+            "new_stem": _installed_stem(items[0], item.system),
+            "saves": saves if move_save else [],
+        })
+        _save_replacements(self._replacements)
+
+    def finish_replacements(self) -> None:
+        """Delete the replaced copy (and move its save) once its RA version
+        is fully installed; forget the swap if the download failed, which
+        leaves the old copy exactly as it was."""
+        pending = getattr(self, "_replacements", None)
+        if not pending:
+            return
+        by_target = {queued.target: queued for queued in self.queue.items}
+        still, messages, changed = [], [], False
+        for job in pending:
+            states = []
+            for target in job["targets"]:
+                queued = by_target.get(target)
+                if queued is not None:
+                    states.append(queued.status)
+                elif os.path.exists(target):
+                    states.append(gsdownloads.DONE)     # landed before a restart
+                else:
+                    states.append(gsdownloads.FAILED)
+            if gsdownloads.FAILED in states or gsdownloads.CANCELLED in states:
+                messages.append(("%s not installed - kept %s"
+                                 % (job["new_name"], job["old_name"]), True))
+                changed = True
+                continue
+            if any(state != gsdownloads.DONE for state in states):
+                still.append(job)
+                continue
+            changed = True
+            messages.append(self._complete_replacement(job))
+        if not changed:
+            return
+        self._replacements = still
+        _save_replacements(still)
+        self.load_data(rescan=False)
+        self.draw_all()
+        for text, bad in messages:
+            self.toast(text, theme.DANGER if bad else None, hold=2.0)
+
+    def _complete_replacement(self, job):
+        old = job["old_path"]
+        if old in job["targets"] or not os.path.exists(old):
+            return ("Installed %s" % job["new_name"], False)
+        try:
+            if os.path.isdir(old):
+                _remove_tree(old)
+            else:
+                os.remove(old)
+        except OSError as exc:
+            return ("Installed %s, but deleting %s failed: %s"
+                    % (job["new_name"], job["old_name"], exc), True)
+        self.installed_entries = [entry for entry in self.installed_entries
+                                  if entry.path != old]
+        message = "Replaced %s with %s" % (job["old_name"], job["new_name"])
+        if job["saves"]:
+            problem = _move_saves(job["saves"], job["old_name"], job["new_stem"])
+            if problem:
+                return (message + " - save not moved: %s" % problem, True)
+            message += ", save moved"
+        return (message, False)
+
     def do_move_installed(self) -> None:
         """Move a game between the SD card and USB."""
         item = self.selected_install()
@@ -2653,6 +3250,73 @@ def _server_time(server: dict) -> str:
     return ""
 
 
+import threading as _threading  # noqa: E402
+
+_RA_HASH_LOCK = _threading.Lock()
+
+
+def _ra_hash_job(item):
+    """``(path, compute)`` for hashing an installed game, or None."""
+    from shared.ra_disc import disc_hash_supported, hash_disc_file
+    from shared.ra_hash import ra_hash_file, ra_hash_supported
+
+    if item.is_folder:
+        if not disc_hash_supported(item.system):
+            return None
+        path = _first_disc(item.path)
+        if path is None:
+            return None
+        return path, lambda: hash_disc_file(path, item.system)
+    if not ra_hash_supported(item.system):
+        return None
+    return item.path, lambda: ra_hash_file(item.path, item.system).md5
+
+
+def _safe_hash(compute):
+    try:
+        return compute()
+    except Exception:
+        return None
+
+
+def _first_disc(folder: str):
+    """The CHD a CD game boots from: disc 1 when the discs are numbered."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.lower().endswith(".chd"))
+    except OSError:
+        return None
+    return os.path.join(folder, names[0]) if names else None
+
+
+def _installed_stem(item, system: str) -> str:
+    """The name a core files a just-installed game's save under: its folder
+    for a CD system (and a pack), else the ROM file's stem - the same rule
+    ``App._note_installed`` uses."""
+    if gsinstall.is_cd_system(system) or getattr(item, "bundle_kind", ""):
+        return os.path.basename(item.directory.rstrip("/"))
+    return os.path.splitext(os.path.basename(item.target))[0]
+
+
+def _move_saves(paths, old_stem: str, new_stem: str) -> str:
+    """Rename each ``<old_stem>.<ext>`` save to ``<new_stem>.<ext>`` in
+    place. Returns "" on success, else why not; never overwrites a save the
+    new version already has."""
+    if not new_stem or new_stem == old_stem:
+        return ""
+    for path in paths:
+        directory, base = os.path.split(path)
+        if not base.startswith(old_stem):
+            continue
+        target = os.path.join(directory, new_stem + base[len(old_stem):])
+        if os.path.exists(target):
+            return "%s already exists" % os.path.basename(target)
+        try:
+            os.rename(path, target)
+        except OSError as exc:
+            return str(exc)
+    return ""
+
+
 def _remove_tree(path: str) -> None:
     """Delete a directory and everything under it."""
     for base, dirs, files in os.walk(path, topdown=False):
@@ -2772,6 +3436,79 @@ def _group_ra_kind(group) -> str:
     return best
 
 
+def _group_ra_verified(group) -> bool:
+    """RA will recognise this very dump (see :mod:`shared.ra_variants`)."""
+    return game_ra_verified(getattr(group, "rows", None))
+
+
+_region_rank = region_rank
+
+
+#: Seconds to wait for the server's health check at startup. It is the one
+#: request that decides whether the rest of startup may use the network.
+STATUS_TIMEOUT = 5
+
+
+#: _NORMALIZE_CACHE kept between runs. Normalising the catalogue's names is
+#: a regex chain per game: ~5 s per start on a MiSTer at fifteen thousand
+#: games, for answers that only change when the normaliser does.
+NAME_CACHE_PATH = os.path.join(MISTER_CONFIG_DIR, "name_cache.json")
+_name_cache_loaded = 0
+
+
+def _build_stamp() -> str:
+    """Identifies the installed zipapp, so a new build drops the cache.
+
+    Empty when not running from an archive (tests, a checkout): there is no
+    cheap way to know the normaliser is unchanged, so nothing is persisted.
+    """
+    import gamesync
+
+    archive = getattr(getattr(gamesync, "__loader__", None), "archive", "")
+    try:
+        info = os.stat(archive) if archive else None
+    except OSError:
+        info = None
+    if info is None:
+        return ""
+    return "%s:%d:%d" % (archive, info.st_size, int(info.st_mtime))
+
+
+def load_name_cache(path: str = NAME_CACHE_PATH, stamp=None) -> None:
+    global _name_cache_loaded
+    stamp = _build_stamp() if stamp is None else stamp
+    if not stamp:
+        return
+    try:
+        with open(path, "r") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or data.get("build") != stamp:
+        return
+    names = data.get("names")
+    if isinstance(names, dict):
+        _NORMALIZE_CACHE.update(names)
+        _name_cache_loaded = len(_NORMALIZE_CACHE)
+
+
+def save_name_cache(path: str = NAME_CACHE_PATH, stamp=None) -> None:
+    """Write the cache back, but only when this run added to it."""
+    global _name_cache_loaded
+    stamp = _build_stamp() if stamp is None else stamp
+    if not stamp or len(_NORMALIZE_CACHE) == _name_cache_loaded:
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as handle:
+            json.dump({"build": stamp, "names": _NORMALIZE_CACHE}, handle,
+                      separators=(",", ":"))
+        os.replace(tmp, path)
+        _name_cache_loaded = len(_NORMALIZE_CACHE)
+    except OSError:
+        pass
+
+
 def _normalize(name: str) -> str:
     """Loose key for "is this catalogue row already installed?".
 
@@ -2783,7 +3520,8 @@ def _normalize(name: str) -> str:
     if cached is None:
         from shared.rom_id import normalize_rom_name
 
-        cached = normalize_rom_name(key)
+        # a file key: a translation is a different ROM from the retail one
+        cached = normalize_rom_name(key, keep_tags=True)
         if len(_NORMALIZE_CACHE) > 40000:
             _NORMALIZE_CACHE.clear()
         _NORMALIZE_CACHE[key] = cached
